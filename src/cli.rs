@@ -1,0 +1,240 @@
+//! Minimal, dependency-free command-line parsing.
+
+use std::path::PathBuf;
+
+use thiserror::Error;
+
+use crate::keyboard_layout::{Content, ContentError};
+
+pub const USAGE: &str = "\
+Usage:
+  osd [OPTIONS] keyboard-layout <ACRONYM> <FULL_NAME>
+  osd --help
+  osd --version
+
+Options:
+  -c, --config <PATH>   Use an alternate configuration file
+  -h, --help            Print this help
+  -V, --version         Print version information
+
+Examples:
+  osd keyboard-layout BR \"Português (Brasil)\"
+  osd --config ~/.config/osd/test.yaml keyboard-layout US \"English (US)\"";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    KeyboardLayout(Content),
+    Help,
+    Version,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Args {
+    pub config: Option<PathBuf>,
+    pub command: Command,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum CliError {
+    #[error("missing command (expected `keyboard-layout`)")]
+    MissingCommand,
+    #[error("unknown command `{0}`")]
+    UnknownCommand(String),
+    #[error("unknown option `{0}`")]
+    UnknownOption(String),
+    #[error("option `{0}` requires a value")]
+    MissingOptionValue(String),
+    #[error("`keyboard-layout` requires an acronym and a full layout name")]
+    MissingLayoutArguments,
+    #[error("unexpected argument `{0}`")]
+    UnexpectedArgument(String),
+    #[error(transparent)]
+    InvalidContent(#[from] ContentError),
+}
+
+/// Parse arguments *without* the program name.
+pub fn parse<I, S>(args: I) -> Result<Args, CliError>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let args: Vec<String> = args.into_iter().map(Into::into).collect();
+    let mut config = None;
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = &args[index];
+        match arg.as_str() {
+            "-h" | "--help" => {
+                return Ok(Args {
+                    config,
+                    command: Command::Help,
+                });
+            }
+            "-V" | "--version" => {
+                return Ok(Args {
+                    config,
+                    command: Command::Version,
+                });
+            }
+            "-c" | "--config" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| CliError::MissingOptionValue(arg.to_owned()))?;
+                config = Some(PathBuf::from(value));
+                index += 2;
+            }
+            _ if arg.starts_with("--config=") => {
+                let value = &arg["--config=".len()..];
+                if value.is_empty() {
+                    return Err(CliError::MissingOptionValue("--config".to_owned()));
+                }
+                config = Some(PathBuf::from(value));
+                index += 1;
+            }
+            _ if arg.starts_with('-') => {
+                return Err(CliError::UnknownOption(arg.to_owned()));
+            }
+            _ => break,
+        }
+    }
+
+    if index >= args.len() {
+        return Err(CliError::MissingCommand);
+    }
+
+    let command = match args[index].as_str() {
+        "keyboard-layout" => {
+            let rest = &args[index + 1..];
+            if rest.len() < 2 {
+                return Err(CliError::MissingLayoutArguments);
+            }
+            if rest.len() > 2 {
+                return Err(CliError::UnexpectedArgument(rest[2].clone()));
+            }
+            Command::KeyboardLayout(Content::new(rest[0].clone(), rest[1].clone())?)
+        }
+        "help" => Command::Help,
+        "version" => Command::Version,
+        other => return Err(CliError::UnknownCommand(other.to_owned())),
+    };
+
+    Ok(Args { config, command })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_str(args: &[&str]) -> Result<Args, CliError> {
+        parse(args.iter().copied())
+    }
+
+    #[test]
+    fn parses_keyboard_layout() {
+        let args = parse_str(&["keyboard-layout", "BR", "Português (Brasil)"]).unwrap();
+        assert_eq!(args.config, None);
+        assert_eq!(
+            args.command,
+            Command::KeyboardLayout(Content {
+                acronym: "BR".into(),
+                full_name: "Português (Brasil)".into()
+            })
+        );
+    }
+
+    #[test]
+    fn preserves_spaces_in_full_name() {
+        let args = parse_str(&["keyboard-layout", "US", "English (United States)"]).unwrap();
+        match args.command {
+            Command::KeyboardLayout(c) => assert_eq!(c.full_name, "English (United States)"),
+            _ => panic!("wrong command"),
+        }
+    }
+
+    #[test]
+    fn parses_help_and_version() {
+        assert_eq!(parse_str(&["--help"]).unwrap().command, Command::Help);
+        assert_eq!(parse_str(&["-h"]).unwrap().command, Command::Help);
+        assert_eq!(parse_str(&["--version"]).unwrap().command, Command::Version);
+        assert_eq!(parse_str(&["-V"]).unwrap().command, Command::Version);
+        assert_eq!(parse_str(&["help"]).unwrap().command, Command::Help);
+    }
+
+    #[test]
+    fn parses_config_option() {
+        let a = parse_str(&["--config", "/tmp/a.yaml", "keyboard-layout", "BR", "Brasil"]).unwrap();
+        assert_eq!(
+            a.config.as_deref(),
+            Some(std::path::Path::new("/tmp/a.yaml"))
+        );
+        let b = parse_str(&["-c", "/tmp/b.yaml", "keyboard-layout", "BR", "Brasil"]).unwrap();
+        assert_eq!(
+            b.config.as_deref(),
+            Some(std::path::Path::new("/tmp/b.yaml"))
+        );
+        let c = parse_str(&["--config=/tmp/c.yaml", "keyboard-layout", "BR", "Brasil"]).unwrap();
+        assert_eq!(
+            c.config.as_deref(),
+            Some(std::path::Path::new("/tmp/c.yaml"))
+        );
+    }
+
+    #[test]
+    fn accepts_spaces_in_acronym() {
+        assert!(parse_str(&["keyboard-layout", "US intl", "English"]).is_ok());
+    }
+
+    #[test]
+    fn rejects_missing_arguments() {
+        assert_eq!(
+            parse_str(&["keyboard-layout"]).unwrap_err(),
+            CliError::MissingLayoutArguments
+        );
+        assert_eq!(
+            parse_str(&["keyboard-layout", "BR"]).unwrap_err(),
+            CliError::MissingLayoutArguments
+        );
+    }
+
+    #[test]
+    fn rejects_missing_command() {
+        assert_eq!(parse_str(&[]).unwrap_err(), CliError::MissingCommand);
+        assert_eq!(
+            parse_str(&["--config", "/tmp/x"]).unwrap_err(),
+            CliError::MissingCommand
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_command() {
+        assert_eq!(
+            parse_str(&["keyboard_layout", "BR", "Brasil"]).unwrap_err(),
+            CliError::UnknownCommand("keyboard_layout".into())
+        );
+    }
+
+    #[test]
+    fn rejects_extra_arguments() {
+        assert_eq!(
+            parse_str(&["keyboard-layout", "BR", "Brasil", "extra"]).unwrap_err(),
+            CliError::UnexpectedArgument("extra".into())
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_option() {
+        assert_eq!(
+            parse_str(&["--nope", "keyboard-layout", "BR", "Brasil"]).unwrap_err(),
+            CliError::UnknownOption("--nope".into())
+        );
+    }
+
+    #[test]
+    fn rejects_empty_content_through_cli() {
+        assert!(matches!(
+            parse_str(&["keyboard-layout", "", "Brasil"]).unwrap_err(),
+            CliError::InvalidContent(ContentError::EmptyAcronym)
+        ));
+    }
+}

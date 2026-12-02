@@ -1,0 +1,31 @@
+[package]
+name = "osd"
+version = "0.1.0"
+edition = "2021"
+# zbus 6.5 (below) requires Rust 1.89; this is the effective crate MSRV.
+rust-version = "1.89"
+description = "Minimal native Wayland OSD for keyboard-layout notifications"
+license = "MIT"
+
+[dependencies]
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+cairo-rs = { version = "0.21", features = ["png"] }
+pangocairo = "0.21"
+pango = "0.21"
+glib = "0.21"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_yaml_ng = "0.10"
+thiserror = "2"
+resvg = { version = "0.45", default-features = false }
+# Session-wide `config.ui` tokens. Only the connection/runtime layer is
+# needed: the OSD makes one raw method call instead of using proxies.
+zbus = { version = "=6.5.0", default-features = false, features = ["default-rt"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

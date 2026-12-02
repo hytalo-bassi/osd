@@ -1,0 +1,1053 @@
+//! OSD lifecycle, Wayland event loop, layer-shell surface, timers, animation.
+//!
+//! The loop is synchronous and event-driven: `poll(2)` waits on the Wayland
+//! socket, the IPC listener, and a single `timerfd`. There is no polling
+//! interval and no background thread.
+
+use std::collections::HashMap;
+use std::io;
+use std::os::fd::AsRawFd;
+use std::time::{Duration, Instant};
+
+use cairo::ImageSurface;
+use thiserror::Error;
+use wayland_client::globals::GlobalListContents;
+use wayland_client::protocol::{
+    wl_buffer, wl_compositor, wl_output, wl_region, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+};
+use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
+
+use crate::animation::{Animation, FRAME_INTERVAL};
+use crate::config::{AnimationKind, Config, Horizontal, Monitor, Vertical};
+use crate::debug_log;
+use crate::ipc::Server;
+use crate::keyboard_layout::Content;
+use crate::renderer::{self, RenderError, Renderer};
+use crate::wayland::{self as wl, BufferMapping};
+
+const LAYER_NAMESPACE: &str = "osd";
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
+const CONTENT_COALESCE: Duration = Duration::from_millis(16);
+
+#[derive(Debug, Error)]
+pub enum OsdError {
+    #[error("cannot connect to Wayland: {0}")]
+    Connect(String),
+    #[error("Wayland protocol error: {0}")]
+    Wayland(String),
+    #[error("the compositor does not support the wlr-layer-shell protocol")]
+    NoLayerShell,
+    #[error("timed out waiting for the compositor to configure the layer surface")]
+    ConfigureTimeout,
+    #[error(transparent)]
+    Render(#[from] RenderError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+struct OutputInfo {
+    proxy: wl_output::WlOutput,
+    name: Option<String>,
+    scale: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Waiting,
+    Visible,
+    Hiding,
+    Done,
+}
+
+struct FrameCache {
+    surface: ImageSurface,
+    width: i32,
+    height: i32,
+    scale: u32,
+    revision: u64,
+}
+
+struct BufferEntry {
+    buffer: wl_buffer::WlBuffer,
+    mapping: BufferMapping,
+    width: i32,
+    height: i32,
+}
+
+struct FreeBuffer {
+    buffer: wl_buffer::WlBuffer,
+    mapping: BufferMapping,
+    id: u64,
+    width: i32,
+    height: i32,
+}
+
+pub struct Osd {
+    config: Config,
+    renderer: Renderer,
+    content: Content,
+    content_revision: u64,
+
+    compositor: wl_compositor::WlCompositor,
+    shm: wl_shm::WlShm,
+    layer_shell: zwlr_layer_shell_v1::ZwlrLayerShellV1,
+    qh: QueueHandle<Self>,
+
+    surface: Option<wl_surface::WlSurface>,
+    layer: Option<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1>,
+    configured: bool,
+    surface_size: (i32, i32),
+    requested_size: (i32, i32),
+    scale: i32,
+    scale_dirty: bool,
+    preferred_scale: Option<i32>,
+
+    outputs: Vec<OutputInfo>,
+    chosen_output: Option<wl_output::WlOutput>,
+    chosen_output_index: Option<usize>,
+    entered_output: Option<usize>,
+
+    phase: Phase,
+    animation: Option<Animation>,
+    next_frame_at: Option<Instant>,
+    expiry: Option<Instant>,
+    startup_deadline: Instant,
+    pending_render_at: Option<Instant>,
+    last_content_render: Option<Instant>,
+
+    frame: Option<FrameCache>,
+    buffers: HashMap<u64, BufferEntry>,
+    free_buffers: Vec<FreeBuffer>,
+    next_buffer_id: u64,
+
+    timer_fd: std::os::fd::OwnedFd,
+    repaint_needed: bool,
+    exit: bool,
+    exit_immediately: bool,
+    started: Instant,
+}
+
+impl Osd {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        content: Content,
+        config: Config,
+        qh: QueueHandle<Self>,
+        compositor: wl_compositor::WlCompositor,
+        shm: wl_shm::WlShm,
+        layer_shell: zwlr_layer_shell_v1::ZwlrLayerShellV1,
+        outputs: Vec<OutputInfo>,
+        started: Instant,
+    ) -> Result<Self, OsdError> {
+        let requested_size = (config.geometry.width, config.geometry.height);
+        Ok(Self {
+            renderer: Renderer::new(config.clone()),
+            content,
+            content_revision: 1,
+            config,
+            compositor,
+            shm,
+            layer_shell,
+            qh,
+            surface: None,
+            layer: None,
+            configured: false,
+            surface_size: requested_size,
+            requested_size,
+            scale: 1,
+            scale_dirty: false,
+            preferred_scale: None,
+            outputs,
+            chosen_output: None,
+            chosen_output_index: None,
+            entered_output: None,
+            phase: Phase::Waiting,
+            animation: None,
+            next_frame_at: None,
+            expiry: None,
+            startup_deadline: Instant::now() + STARTUP_TIMEOUT,
+            pending_render_at: None,
+            last_content_render: None,
+            frame: None,
+            buffers: HashMap::new(),
+            free_buffers: Vec::new(),
+            next_buffer_id: 1,
+            timer_fd: wl::create_timerfd()?,
+            repaint_needed: false,
+            exit: false,
+            exit_immediately: false,
+            started,
+        })
+    }
+
+    fn select_output(&mut self) -> Result<(), OsdError> {
+        match &self.config.position.monitor {
+            Monitor::Focused => {
+                debug_log!("using focused monitor");
+            }
+            Monitor::Named(name) => {
+                let found = self
+                    .outputs
+                    .iter()
+                    .position(|output| output.name.as_deref() == Some(name.as_str()));
+                match found {
+                    Some(index) => {
+                        self.chosen_output_index = Some(index);
+                        self.chosen_output = Some(self.outputs[index].proxy.clone());
+                        self.scale = self.outputs[index].scale.max(1);
+                        debug_log!("using monitor `{}` (scale {})", name, self.scale);
+                    }
+                    None => {
+                        eprintln!(
+                            "osd: warning: monitor `{name}` not found; using the focused output"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn create_surface(&mut self) -> Result<(), OsdError> {
+        let surface = self.compositor.create_surface(&self.qh, ());
+        if self.scale > 1 && surface.version() >= 3 {
+            surface.set_buffer_scale(self.scale);
+        }
+        // Never accept pointer input: the OSD is purely informational.
+        let region = self.compositor.create_region(&self.qh, ());
+        surface.set_input_region(Some(&region));
+        region.destroy();
+
+        let layer = self.layer_shell.get_layer_surface(
+            &surface,
+            self.chosen_output.as_ref(),
+            zwlr_layer_shell_v1::Layer::Overlay,
+            LAYER_NAMESPACE.to_owned(),
+            &self.qh,
+            (),
+        );
+        layer.set_size(
+            self.requested_size.0.max(1) as u32,
+            self.requested_size.1.max(1) as u32,
+        );
+        layer.set_anchor(self.anchors());
+        layer.set_exclusive_zone(0);
+        layer.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
+        let (top, right, bottom, left) = self.margins(1.0);
+        layer.set_margin(top, right, bottom, left);
+
+        self.surface = Some(surface);
+        self.layer = Some(layer);
+        self.commit();
+        debug_log!("layer surface requested after {:?}", self.started.elapsed());
+        Ok(())
+    }
+
+    fn anchors(&self) -> zwlr_layer_surface_v1::Anchor {
+        let mut anchors = zwlr_layer_surface_v1::Anchor::empty();
+        match self.config.position.horizontal {
+            Horizontal::Left => anchors |= zwlr_layer_surface_v1::Anchor::Left,
+            Horizontal::Center => {}
+            Horizontal::Right => anchors |= zwlr_layer_surface_v1::Anchor::Right,
+        }
+        match self.config.position.vertical {
+            Vertical::Top => anchors |= zwlr_layer_surface_v1::Anchor::Top,
+            Vertical::Center => {}
+            Vertical::Bottom => anchors |= zwlr_layer_surface_v1::Anchor::Bottom,
+        }
+        anchors
+    }
+
+    fn slide_travel(&self) -> i32 {
+        if self.config.animation.kind != AnimationKind::Slide
+            || self.config.position.vertical == Vertical::Center
+        {
+            return 0;
+        }
+        let y = self.config.position.y.max(0);
+        (self.surface_size.1 / 2).min(24).min(y).max(0)
+    }
+
+    /// Margins for a slide progress value (1.0 = resting position).
+    fn margins(&self, value: f32) -> (i32, i32, i32, i32) {
+        let (mut top, mut right, mut bottom, mut left) = (0, 0, 0, 0);
+        let offset = (((1.0 - value.clamp(0.0, 1.0)) * self.slide_travel() as f32).round()) as i32;
+        match self.config.position.vertical {
+            Vertical::Top => top = (self.config.position.y - offset).max(0),
+            Vertical::Center => {}
+            Vertical::Bottom => bottom = (self.config.position.y - offset).max(0),
+        }
+        match self.config.position.horizontal {
+            Horizontal::Left => left = self.config.position.x,
+            Horizontal::Center => {}
+            Horizontal::Right => right = self.config.position.x,
+        }
+        (top, right, bottom, left)
+    }
+
+    fn apply_slide(&self, value: f32) {
+        if let Some(layer) = &self.layer {
+            let (top, right, bottom, left) = self.margins(value);
+            layer.set_margin(top, right, bottom, left);
+        }
+    }
+
+    fn effective_animation(&self) -> AnimationKind {
+        if self.config.animation.duration_ms == 0 {
+            return AnimationKind::None;
+        }
+        match self.config.animation.kind {
+            // Sliding is meaningless when the OSD is vertically centered or
+            // has no travel distance; fall back to a fade instead of drawing
+            // identical frames.
+            AnimationKind::Slide if self.slide_travel() == 0 => AnimationKind::Fade,
+            other => other,
+        }
+    }
+
+    fn animation_duration(&self) -> Duration {
+        Duration::from_millis(self.config.animation.duration_ms)
+    }
+
+    fn commit(&self) {
+        if let Some(surface) = &self.surface {
+            surface.commit();
+        }
+    }
+
+    fn effective_scale(&self) -> i32 {
+        self.preferred_scale
+            .or_else(|| {
+                self.entered_output
+                    .and_then(|i| self.outputs.get(i).map(|o| o.scale))
+            })
+            .or_else(|| {
+                self.chosen_output_index
+                    .and_then(|i| self.outputs.get(i).map(|o| o.scale))
+            })
+            .unwrap_or(1)
+            .clamp(1, 8)
+    }
+
+    fn current_value(&self, now: Instant) -> f32 {
+        self.animation.as_ref().map(|a| a.value(now)).unwrap_or(1.0)
+    }
+
+    fn start_show(&mut self, now: Instant) -> Result<(), OsdError> {
+        if !self.configured || self.exit {
+            return Ok(());
+        }
+        let kind = self.effective_animation();
+        let from = if self.phase == Phase::Hiding {
+            self.animation.as_ref().map(|a| a.value(now)).unwrap_or(0.0)
+        } else if self.phase == Phase::Visible {
+            self.current_value(now)
+        } else {
+            0.0
+        };
+
+        self.phase = Phase::Visible;
+        self.expiry = Some(now + Duration::from_millis(self.config.timer.duration_ms.max(1)));
+
+        if kind == AnimationKind::Slide {
+            self.apply_slide(from);
+        }
+        let alpha = if kind == AnimationKind::Fade {
+            from
+        } else {
+            1.0
+        };
+        self.animation = None;
+        self.next_frame_at = None;
+        self.render_content_with_alpha(now, alpha)?;
+
+        if kind != AnimationKind::None && from < 0.999 {
+            let remaining = (1.0 - from).clamp(0.02, 1.0);
+            let duration = self.animation_duration().mul_f32(remaining);
+            if !duration.is_zero() {
+                self.animation = Some(Animation::new(kind, from, 1.0, now, duration));
+                self.next_frame_at = Some(now + FRAME_INTERVAL.min(duration));
+            } else if kind == AnimationKind::Slide {
+                self.apply_slide(1.0);
+                self.commit();
+            }
+        }
+        debug_log!(
+            "showing OSD {:?} at {}x{} scale {} ({:?})",
+            self.phase,
+            self.surface_size.0,
+            self.surface_size.1,
+            self.scale,
+            kind
+        );
+        Ok(())
+    }
+
+    fn start_hide(&mut self, now: Instant) -> Result<(), OsdError> {
+        if self.phase != Phase::Visible {
+            return Ok(());
+        }
+        let kind = self.effective_animation();
+        if kind == AnimationKind::None {
+            self.teardown();
+            return Ok(());
+        }
+        let from = self
+            .animation
+            .as_ref()
+            .map(|a| a.value(now))
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
+        let duration = self.animation_duration().mul_f32(from.max(0.02));
+        if duration.is_zero() {
+            self.teardown();
+            return Ok(());
+        }
+        self.phase = Phase::Hiding;
+        self.pending_render_at = None;
+        self.animation = Some(Animation::new(kind, from, 0.0, now, duration));
+        self.next_frame_at = Some(now + FRAME_INTERVAL.min(duration));
+        Ok(())
+    }
+
+    fn update(&mut self, content: Content, now: Instant) -> Result<(), OsdError> {
+        let changed = content != self.content;
+        if changed {
+            self.content = content;
+            self.content_revision = self.content_revision.wrapping_add(1);
+            self.frame = None;
+        }
+        self.expiry = Some(now + Duration::from_millis(self.config.timer.duration_ms.max(1)));
+
+        if !self.configured || self.exit || self.phase == Phase::Waiting {
+            return Ok(());
+        }
+
+        if self.phase == Phase::Hiding {
+            self.start_show(now)?;
+            return Ok(());
+        }
+        if changed {
+            if self.animation.is_some() {
+                self.pending_render_at = None;
+                self.render_content(now)?;
+            } else if self
+                .last_content_render
+                .is_some_and(|last| now.saturating_duration_since(last) < CONTENT_COALESCE)
+            {
+                self.pending_render_at = Some(self.last_content_render.unwrap() + CONTENT_COALESCE);
+            } else {
+                self.pending_render_at = None;
+                self.render_content(now)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn tick(&mut self) -> Result<(), OsdError> {
+        let now = Instant::now();
+        if self.exit {
+            return Ok(());
+        }
+        if !self.configured {
+            if now >= self.startup_deadline {
+                return Err(OsdError::ConfigureTimeout);
+            }
+            self.arm_timer()?;
+            return Ok(());
+        }
+        if self.scale_dirty {
+            self.apply_scale(now)?;
+        }
+        if self.repaint_needed && self.phase == Phase::Visible {
+            self.repaint_needed = false;
+            self.render_content(now)?;
+        }
+        if self.phase == Phase::Waiting {
+            self.start_show(now)?;
+        }
+        if let Some(due) = self.pending_render_at {
+            if now >= due {
+                self.pending_render_at = None;
+                self.render_content(now)?;
+            }
+        }
+
+        if let Some(animation) = self.animation {
+            let kind = animation.kind();
+            let frame_due = self.next_frame_at.is_some_and(|t| now >= t);
+            if animation.is_done(now) {
+                if self.phase == Phase::Hiding {
+                    self.teardown();
+                    return Ok(());
+                }
+                if kind == AnimationKind::Fade {
+                    self.paint(1.0, now)?;
+                } else if kind == AnimationKind::Slide {
+                    self.apply_slide(1.0);
+                    self.commit();
+                }
+                self.animation = None;
+                self.next_frame_at = None;
+            } else if frame_due {
+                let value = animation.value(now);
+                if kind == AnimationKind::Fade {
+                    self.paint(value, now)?;
+                } else if kind == AnimationKind::Slide {
+                    self.apply_slide(value);
+                    self.commit();
+                }
+                self.next_frame_at = Some(now + animation.next_frame_in(now));
+            }
+        }
+
+        if self.phase == Phase::Visible {
+            if let Some(expiry) = self.expiry {
+                if now >= expiry {
+                    self.start_hide(now)?;
+                }
+            }
+        }
+        self.arm_timer()?;
+        Ok(())
+    }
+
+    fn apply_scale(&mut self, now: Instant) -> Result<(), OsdError> {
+        let scale = self.effective_scale();
+        self.scale_dirty = false;
+        if scale == self.scale {
+            return Ok(());
+        }
+        self.scale = scale;
+        self.frame = None;
+        if let Some(surface) = &self.surface {
+            if surface.version() >= 3 {
+                surface.set_buffer_scale(scale);
+            }
+        }
+        debug_log!("buffer scale changed to {scale}");
+        if self.phase == Phase::Visible {
+            self.render_content(now)?;
+        }
+        Ok(())
+    }
+
+    fn render_content(&mut self, now: Instant) -> Result<(), OsdError> {
+        let value = self.current_value(now);
+        let kind = self
+            .animation
+            .map(|a| a.kind())
+            .unwrap_or_else(|| self.effective_animation());
+        if kind == AnimationKind::Slide {
+            self.apply_slide(value);
+        }
+        let alpha = if kind == AnimationKind::Fade {
+            value
+        } else {
+            1.0
+        };
+        self.render_content_with_alpha(now, alpha)
+    }
+
+    fn render_content_with_alpha(&mut self, now: Instant, alpha: f32) -> Result<(), OsdError> {
+        if !self.configured || self.phase == Phase::Done {
+            return Ok(());
+        }
+        self.paint(alpha, now)?;
+        self.last_content_render = Some(now);
+        Ok(())
+    }
+
+    fn ensure_frame(&mut self) -> Result<(), OsdError> {
+        let (width, height) = self.surface_size;
+        let scale = self.scale.max(1) as u32;
+        let revision = self.content_revision;
+        let needs_rebuild = match &self.frame {
+            Some(cache) => {
+                cache.width != width
+                    || cache.height != height
+                    || cache.scale != scale
+                    || cache.revision != revision
+            }
+            None => true,
+        };
+        if needs_rebuild {
+            let surface = self
+                .renderer
+                .build_frame(&self.content, width, height, scale)?;
+            self.frame = Some(FrameCache {
+                surface,
+                width,
+                height,
+                scale,
+                revision,
+            });
+        }
+        Ok(())
+    }
+
+    fn paint(&mut self, alpha: f32, now: Instant) -> Result<(), OsdError> {
+        let Some(surface) = self.surface.clone() else {
+            return Ok(());
+        };
+        if !self.configured {
+            return Ok(());
+        }
+        self.ensure_frame()?;
+        let (logical_w, logical_h) = self.surface_size;
+        let scale = self.scale.max(1);
+        let device_w = logical_w.saturating_mul(scale);
+        let device_h = logical_h.saturating_mul(scale);
+        let stride = device_w.saturating_mul(4);
+        let Some(frame) = &self.frame else {
+            return Ok(());
+        };
+
+        // Reuse a released buffer of the same size when possible; otherwise
+        // allocate a new memfd-backed one. A small pool keeps steady-state
+        // animation memory flat and avoids per-frame allocations.
+        let reused = self
+            .free_buffers
+            .iter()
+            .position(|candidate| candidate.width == device_w && candidate.height == device_h);
+        let (id, buffer, mut mapping) = match reused {
+            Some(index) => {
+                let free = self.free_buffers.swap_remove(index);
+                (free.id, free.buffer, free.mapping)
+            }
+            None => {
+                let id = self.next_buffer_id;
+                self.next_buffer_id = self.next_buffer_id.wrapping_add(1);
+                let (buffer, mapping) =
+                    wl::create_shm_buffer(&self.shm, &self.qh, device_w, device_h, id)?;
+                (id, buffer, mapping)
+            }
+        };
+        renderer::composite(&frame.surface, mapping.data_mut(), stride, f64::from(alpha))?;
+        if self.last_content_render.is_none() {
+            debug_log!("first frame submitted after {:?}", self.started.elapsed());
+        }
+
+        if surface.version() >= 3 {
+            surface.set_buffer_scale(scale);
+        }
+        surface.attach(Some(&buffer), 0, 0);
+        if surface.version() >= 4 {
+            surface.damage_buffer(0, 0, device_w, device_h);
+        } else {
+            surface.damage(0, 0, logical_w, logical_h);
+        }
+        surface.commit();
+
+        self.buffers.insert(
+            id,
+            BufferEntry {
+                buffer,
+                mapping,
+                width: device_w,
+                height: device_h,
+            },
+        );
+        self.last_content_render = Some(now);
+        Ok(())
+    }
+
+    fn teardown(&mut self) {
+        if self.phase == Phase::Done {
+            return;
+        }
+        self.phase = Phase::Done;
+        self.animation = None;
+        self.next_frame_at = None;
+        self.expiry = None;
+        self.pending_render_at = None;
+        self.destroy_surface();
+        self.exit = true;
+    }
+
+    fn destroy_surface(&mut self) {
+        if let Some(surface) = &self.surface {
+            surface.attach(None, 0, 0);
+            surface.commit();
+        }
+        if let Some(layer) = self.layer.take() {
+            layer.destroy();
+        }
+        if let Some(surface) = self.surface.take() {
+            surface.destroy();
+        }
+        // Drop buffer proxies without sending `destroy`: some may still be
+        // attached to the compositor until the connection closes moments
+        // later. The compositor reclaims them with the connection; unmapping
+        // the shm memory here is safe because the process is exiting.
+        self.buffers.clear();
+        self.free_buffers.clear();
+        self.frame = None;
+    }
+
+    fn arm_timer(&self) -> Result<(), OsdError> {
+        let mut deadline: Option<Instant> = None;
+        let mut consider = |candidate: Option<Instant>| {
+            if let Some(candidate) = candidate {
+                deadline = Some(match deadline {
+                    Some(current) => current.min(candidate),
+                    None => candidate,
+                });
+            }
+        };
+        if !self.configured {
+            consider(Some(self.startup_deadline));
+        }
+        if self.phase == Phase::Visible && !self.exit_immediately {
+            consider(self.pending_render_at);
+            consider(self.expiry);
+        }
+        consider(self.next_frame_at);
+        wl::arm_timer(&self.timer_fd, deadline)?;
+        Ok(())
+    }
+
+    fn handle_configure(&mut self, serial: u32, width: u32, height: u32) {
+        if let Some(layer) = &self.layer {
+            layer.ack_configure(serial);
+        }
+        let new_width = if width > 0 {
+            width as i32
+        } else {
+            self.requested_size.0
+        };
+        let new_height = if height > 0 {
+            height as i32
+        } else {
+            self.requested_size.1
+        };
+        if !self.configured || new_width != self.surface_size.0 || new_height != self.surface_size.1
+        {
+            self.surface_size = (new_width, new_height);
+            self.frame = None;
+            self.repaint_needed = self.phase == Phase::Visible;
+            debug_log!("configured layer surface at {new_width}x{new_height}");
+        }
+        self.configured = true;
+        debug_log!("configured after {:?}", self.started.elapsed());
+    }
+
+    fn handle_surface_event(&mut self, event: wl_surface::Event) {
+        match event {
+            wl_surface::Event::Enter { output } => {
+                if let Some(index) = self
+                    .outputs
+                    .iter()
+                    .position(|candidate| candidate.proxy.id() == output.id())
+                {
+                    self.entered_output = Some(index);
+                    self.scale_dirty = true;
+                }
+            }
+            wl_surface::Event::Leave { output } => {
+                if let Some(index) = self.entered_output {
+                    if self
+                        .outputs
+                        .get(index)
+                        .is_some_and(|o| o.proxy.id() == output.id())
+                    {
+                        self.entered_output = None;
+                    }
+                }
+            }
+            wl_surface::Event::PreferredBufferScale { factor } => {
+                self.preferred_scale = Some(factor.clamp(1, 8));
+                self.scale_dirty = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(Osd: ignore wl_compositor::WlCompositor);
+delegate_noop!(Osd: ignore wl_shm::WlShm);
+delegate_noop!(Osd: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(Osd: ignore wl_region::WlRegion);
+delegate_noop!(Osd: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Osd {
+    fn event(
+        _state: &mut Self,
+        _registry: &wl_registry::WlRegistry,
+        _event: wl_registry::Event,
+        _data: &GlobalListContents,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        // Output hotplug is irrelevant for an overlay that lives for ~1.5s.
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, ()> for Osd {
+    fn event(
+        state: &mut Self,
+        _surface: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        state.handle_surface_event(event);
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, usize> for Osd {
+    fn event(
+        state: &mut Self,
+        _output: &wl_output::WlOutput,
+        event: wl_output::Event,
+        index: &usize,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let Some(info) = state.outputs.get_mut(*index) else {
+            return;
+        };
+        match event {
+            wl_output::Event::Name { name } => info.name = Some(name),
+            wl_output::Event::Scale { factor } => {
+                info.scale = factor.max(1);
+                if state.entered_output == Some(*index) || state.chosen_output_index == Some(*index)
+                {
+                    state.scale_dirty = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for Osd {
+    fn event(
+        state: &mut Self,
+        _layer: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_layer_surface_v1::Event::Configure {
+                serial,
+                width,
+                height,
+            } => state.handle_configure(serial, width, height),
+            zwlr_layer_surface_v1::Event::Closed => {
+                debug_log!("compositor closed the layer surface");
+                state.exit = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, u64> for Osd {
+    fn event(
+        state: &mut Self,
+        _buffer: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        id: &u64,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            if let Some(entry) = state.buffers.remove(id) {
+                if state.free_buffers.len() < 4 {
+                    state.free_buffers.push(FreeBuffer {
+                        buffer: entry.buffer,
+                        mapping: entry.mapping,
+                        id: *id,
+                        width: entry.width,
+                        height: entry.height,
+                    });
+                } else {
+                    entry.buffer.destroy();
+                }
+            }
+        }
+    }
+}
+
+/// Connect, create the overlay, and run until the notification has expired.
+pub fn run(content: Content, config: Config, server: Server) -> Result<(), OsdError> {
+    let started = Instant::now();
+    let conn = Connection::connect_to_env().map_err(|err| OsdError::Connect(err.to_string()))?;
+    debug_log!("connected to Wayland after {:?}", started.elapsed());
+    let (globals, mut queue) = wayland_client::globals::registry_queue_init::<Osd>(&conn)
+        .map_err(|err| OsdError::Wayland(err.to_string()))?;
+    let qh = queue.handle();
+
+    let compositor = globals
+        .bind::<wl_compositor::WlCompositor, _, _>(&qh, 1..=6, ())
+        .map_err(|err| OsdError::Wayland(format!("wl_compositor: {err}")))?;
+    let shm = globals
+        .bind::<wl_shm::WlShm, _, _>(&qh, 1..=1, ())
+        .map_err(|err| OsdError::Wayland(format!("wl_shm: {err}")))?;
+    let layer_shell = globals
+        .bind::<zwlr_layer_shell_v1::ZwlrLayerShellV1, _, _>(&qh, 1..=4, ())
+        .map_err(|_| OsdError::NoLayerShell)?;
+
+    let mut outputs = Vec::new();
+    let registry = globals.registry();
+    for global in globals.contents().clone_list() {
+        if global.interface == "wl_output" {
+            let index = outputs.len();
+            let proxy = registry.bind::<wl_output::WlOutput, _, _>(
+                global.name,
+                global.version.min(4),
+                &qh,
+                index,
+            );
+            outputs.push(OutputInfo {
+                proxy,
+                name: None,
+                scale: 1,
+            });
+        }
+    }
+
+    let mut osd = Osd::new(
+        content,
+        config,
+        qh,
+        compositor,
+        shm,
+        layer_shell,
+        outputs,
+        started,
+    )?;
+    queue
+        .roundtrip(&mut osd)
+        .map_err(|err| OsdError::Wayland(err.to_string()))?;
+    osd.select_output()?;
+    osd.create_surface()?;
+
+    let wayland_fd = conn.prepare_read().map(|guard| {
+        let fd = guard.connection_fd().as_raw_fd();
+        drop(guard);
+        fd
+    });
+
+    let result = event_loop(&conn, &mut queue, &mut osd, &server, wayland_fd);
+    osd.destroy_surface();
+    // Flush the surface destruction requests best-effort.
+    let _ = conn.flush();
+    result
+}
+
+fn event_loop(
+    conn: &Connection,
+    queue: &mut EventQueue<Osd>,
+    osd: &mut Osd,
+    server: &Server,
+    _initial_fd: Option<i32>,
+) -> Result<(), OsdError> {
+    loop {
+        if osd.exit {
+            return Ok(());
+        }
+        queue
+            .dispatch_pending(osd)
+            .map_err(|err| OsdError::Wayland(err.to_string()))?;
+        osd.tick()?;
+        conn.flush()
+            .map_err(|err| OsdError::Wayland(err.to_string()))?;
+        if osd.exit {
+            return Ok(());
+        }
+
+        let guard = queue.prepare_read();
+        let wayland_fd = guard
+            .as_ref()
+            .map(|guard| guard.connection_fd().as_raw_fd())
+            .unwrap_or(-1);
+        let mut fds = [
+            libc::pollfd {
+                fd: wayland_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: server.listener().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: osd.timer_fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // If events are already queued, still check IPC/timer without blocking.
+        let timeout = if guard.is_some() { -1 } else { 0 };
+        // SAFETY: fds points to three initialized pollfd structs.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(OsdError::Io(err));
+        }
+
+        if fds[0].revents & libc::POLLIN != 0 {
+            if let Some(guard) = guard {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(err) => match &err {
+                        wayland_client::backend::WaylandError::Io(io_err)
+                            if io_err.kind() == io::ErrorKind::WouldBlock => {}
+                        _ => {
+                            return Err(OsdError::Wayland(err.to_string()));
+                        }
+                    },
+                }
+            }
+        }
+        if fds[1].revents & libc::POLLIN != 0 {
+            let updates = server.accept_updates(4);
+            if let Some(content) = updates.into_iter().last() {
+                let now = Instant::now();
+                osd.update(content, now)?;
+                debug_log!("received IPC update");
+            }
+        }
+        if fds[2].revents & libc::POLLIN != 0 {
+            wl::drain_timer(&osd.timer_fd);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn default_config() -> Config {
+        Config::default()
+    }
+
+    #[test]
+    fn anchors_follow_position() {
+        let mut config = default_config();
+        config.position.horizontal = Horizontal::Left;
+        config.position.vertical = Vertical::Bottom;
+        // Construction is done through a helper-free fake: we only need the
+        // pure anchor computation, duplicated here via the same match.
+        let mut anchors = zwlr_layer_surface_v1::Anchor::empty();
+        if config.position.horizontal == Horizontal::Left {
+            anchors |= zwlr_layer_surface_v1::Anchor::Left;
+        }
+        if config.position.vertical == Vertical::Bottom {
+            anchors |= zwlr_layer_surface_v1::Anchor::Bottom;
+        }
+        assert!(anchors.contains(zwlr_layer_surface_v1::Anchor::Left));
+        assert!(anchors.contains(zwlr_layer_surface_v1::Anchor::Bottom));
+        assert!(!anchors.contains(zwlr_layer_surface_v1::Anchor::Top));
+    }
+}

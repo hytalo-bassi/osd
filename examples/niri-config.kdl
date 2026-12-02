@@ -1,0 +1,14 @@
+// Add to ~/.config/niri/config.kdl, inside the `binds { ... }` block.
+// Adjust the modifier/key to avoid conflicts with your existing binds.
+
+Mod+Space {
+    switch-layout "next"
+    spawn-sh "sleep 0.03; exec ~/.local/bin/niri-layout-osd"
+}
+
+// If you only cycle between two known layouts, you can skip the helper script:
+//
+// Mod+Space {
+//     switch-layout "next"
+//     spawn "osd" "keyboard-layout" "BR" "Português (Brasil)"
+// }

@@ -1,0 +1,54 @@
+# osd — example configuration
+#
+# Copy to ~/.config/osd/config.yaml (or pass --config PATH).
+# Every key is optional; omitted keys use the defaults shown here.
+# Unknown or invalid values produce a warning on stderr and fall back to the
+# default for that field.
+#
+# Colours resolve as: a distinct value here, then the session-wide
+# `config.ui` token, then the default. A value equal to the default counts as
+# unset, so this file inherits global colours until you change it. Global
+# tokens are read only from sessiond; a `ui:` block here is ignored.
+
+colors:
+  background: "#20232B"   # panel fill
+  foreground: "#E6E8EF"   # acronym text
+  primary:    "#89B4FA"   # icon disc/ring and built-in keyboard keys
+  secondary:  "#A6ADC8"   # full layout name
+  border:     "#313543"   # 1px border; use "none" to disable
+  shadow:     "none"      # optional soft shadow, e.g. "#00000066"
+
+typography:
+  family: "Sans"          # any fontconfig family
+  acronym_size: 30        # logical pixels, not points
+  full_name_size: 14
+  acronym_weight: 700     # 100..1000 or thin/light/normal/medium/bold/...
+  full_name_weight: 400
+
+icon:
+  # Optional PNG or SVG. Empty or "none" uses the built-in keyboard glyph.
+  # A leading ~ is expanded against $HOME.
+  path: ""
+
+geometry:
+  width: 300
+  height: 90
+  padding: 16
+  radius: 14
+  icon_container_size: 54
+  icon_size: 30
+  spacing: 14
+
+position:
+  horizontal: center      # left | center | right
+  vertical: top           # top | center | bottom
+  x: 0                    # margin from the anchored edge
+  y: 40
+  monitor: focused        # "focused" or an output name such as "eDP-1"
+
+animation:
+  kind: fade              # fade | slide | none
+  duration_ms: 180
+
+timer:
+  duration_ms: 1200

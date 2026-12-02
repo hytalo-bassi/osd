@@ -1,0 +1,1234 @@
+//! Configuration loading, defaulting, validation, and colour/path parsing.
+//!
+//! Configuration is intentionally forgiving: a broken value produces a warning
+//! and falls back to a sensible default instead of preventing the OSD from
+//! appearing. A syntactically invalid YAML file falls back to the full defaults.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::sessiond::UiTokens;
+
+pub const DEFAULT_FILENAME: &str = "config.yaml";
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// Colours
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Color {
+    pub const TRANSPARENT: Color = Color {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 0,
+    };
+
+    /// Parse `#RGB`, `#RGBA`, `#RRGGBB`, or `#RRGGBBAA`.
+    pub fn parse(value: &str) -> Result<Self, ColorError> {
+        let value = value.trim();
+        let hex = value.strip_prefix('#').ok_or(ColorError::MissingHash)?;
+        if !hex.is_ascii() {
+            return Err(ColorError::InvalidHex);
+        }
+        let digit = |c: u8| -> Result<u8, ColorError> {
+            match c {
+                b'0'..=b'9' => Ok(c - b'0'),
+                b'a'..=b'f' => Ok(c - b'a' + 10),
+                b'A'..=b'F' => Ok(c - b'A' + 10),
+                _ => Err(ColorError::InvalidHex),
+            }
+        };
+        let bytes = hex.as_bytes();
+        match bytes.len() {
+            3 | 4 => {
+                let mut c = [0u8; 4];
+                c[3] = 0xff;
+                for (i, b) in bytes.iter().enumerate() {
+                    let v = digit(*b)?;
+                    c[i] = v * 17;
+                }
+                Ok(Color {
+                    r: c[0],
+                    g: c[1],
+                    b: c[2],
+                    a: c[3],
+                })
+            }
+            6 | 8 => {
+                let mut c = [0u8; 4];
+                c[3] = 0xff;
+                for i in 0..bytes.len() / 2 {
+                    let hi = digit(bytes[i * 2])?;
+                    let lo = digit(bytes[i * 2 + 1])?;
+                    c[i] = hi * 16 + lo;
+                }
+                Ok(Color {
+                    r: c[0],
+                    g: c[1],
+                    b: c[2],
+                    a: c[3],
+                })
+            }
+            _ => Err(ColorError::InvalidLength),
+        }
+    }
+
+    pub fn is_transparent(self) -> bool {
+        self.a == 0
+    }
+
+    pub fn rgba_f64(self) -> (f64, f64, f64, f64) {
+        (
+            f64::from(self.r) / 255.0,
+            f64::from(self.g) / 255.0,
+            f64::from(self.b) / 255.0,
+            f64::from(self.a) / 255.0,
+        )
+    }
+}
+
+impl fmt::Debug for Color {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "#{:02x}{:02x}{:02x}{:02x}",
+            self.r, self.g, self.b, self.a
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ColorError {
+    #[error("colour must start with `#`")]
+    MissingHash,
+    #[error("colour must have 3, 4, 6, or 8 hexadecimal digits")]
+    InvalidLength,
+    #[error("colour contains non-hexadecimal characters")]
+    InvalidHex,
+}
+
+// ---------------------------------------------------------------------------
+// Validated configuration
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnimationKind {
+    Fade,
+    Slide,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Horizontal {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Vertical {
+    Top,
+    Center,
+    Bottom,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Monitor {
+    Focused,
+    Named(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Colors {
+    pub background: Color,
+    pub foreground: Color,
+    pub primary: Color,
+    pub secondary: Color,
+    pub border: Color,
+    pub shadow: Option<Color>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Typography {
+    pub family: String,
+    pub acronym_size: f64,
+    pub full_name_size: f64,
+    pub acronym_weight: i32,
+    pub full_name_weight: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Icon {
+    pub path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Geometry {
+    pub width: i32,
+    pub height: i32,
+    pub padding: i32,
+    pub radius: i32,
+    pub icon_container_size: i32,
+    pub icon_size: i32,
+    pub spacing: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Position {
+    pub horizontal: Horizontal,
+    pub vertical: Vertical,
+    pub x: i32,
+    pub y: i32,
+    pub monitor: Monitor,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Animation {
+    pub kind: AnimationKind,
+    pub duration_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Timer {
+    pub duration_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    pub colors: Colors,
+    pub typography: Typography,
+    pub icon: Icon,
+    pub geometry: Geometry,
+    pub position: Position,
+    pub animation: Animation,
+    pub timer: Timer,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            colors: Colors {
+                background: Color::parse("#20232B").unwrap(),
+                foreground: Color::parse("#E6E8EF").unwrap(),
+                primary: Color::parse("#89B4FA").unwrap(),
+                secondary: Color::parse("#A6ADC8").unwrap(),
+                border: Color::parse("#313543").unwrap(),
+                shadow: None,
+            },
+            typography: Typography {
+                family: "Sans".to_owned(),
+                acronym_size: 30.0,
+                full_name_size: 14.0,
+                acronym_weight: 700,
+                full_name_weight: 400,
+            },
+            icon: Icon { path: None },
+            geometry: Geometry {
+                width: 300,
+                height: 90,
+                padding: 16,
+                radius: 14,
+                icon_container_size: 54,
+                icon_size: 30,
+                spacing: 14,
+            },
+            position: Position {
+                horizontal: Horizontal::Center,
+                vertical: Vertical::Top,
+                x: 0,
+                y: 40,
+                monitor: Monitor::Focused,
+            },
+            animation: Animation {
+                kind: AnimationKind::Fade,
+                duration_ms: 180,
+            },
+            timer: Timer { duration_ms: 1200 },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Raw YAML representation
+// ---------------------------------------------------------------------------
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawConfig {
+    colors: Option<RawColors>,
+    typography: Option<RawTypography>,
+    icon: Option<RawIcon>,
+    geometry: Option<RawGeometry>,
+    position: Option<RawPosition>,
+    animation: Option<RawAnimation>,
+    timer: Option<RawTimer>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawColors {
+    background: Option<String>,
+    foreground: Option<String>,
+    primary: Option<String>,
+    secondary: Option<String>,
+    border: Option<String>,
+    shadow: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawTypography {
+    family: Option<String>,
+    acronym_size: Option<f64>,
+    full_name_size: Option<f64>,
+    acronym_weight: Option<String>,
+    full_name_weight: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawIcon {
+    path: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawGeometry {
+    width: Option<i64>,
+    height: Option<i64>,
+    padding: Option<i64>,
+    radius: Option<i64>,
+    icon_container_size: Option<i64>,
+    icon_size: Option<i64>,
+    spacing: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawPosition {
+    horizontal: Option<String>,
+    vertical: Option<String>,
+    /// Accepted for compatibility with the schema sketch in the project brief.
+    /// It is only used as a fallback for `vertical`.
+    anchor: Option<String>,
+    x: Option<i64>,
+    y: Option<i64>,
+    monitor: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawAnimation {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    duration_ms: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawTimer {
+    duration_ms: Option<i64>,
+}
+
+// ---------------------------------------------------------------------------
+// Loading and validation
+// ---------------------------------------------------------------------------
+
+/// `$XDG_CONFIG_HOME/osd/config.yaml`, falling back to `$HOME/.config/...`.
+pub fn default_path(home: &Path) -> PathBuf {
+    match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("osd").join(DEFAULT_FILENAME),
+        _ => home.join(".config").join("osd").join(DEFAULT_FILENAME),
+    }
+}
+
+/// Load a configuration file and resolve it against session-wide tokens.
+///
+/// Missing files silently yield the YAML defaults, which still inherit any
+/// tokens supplied by sessiond. Unreadable or malformed files yield defaults
+/// plus a warning, again with sessiond tokens applied.
+pub fn load_with_ui(path: &Path, home: &Path, ui: &UiTokens) -> (Config, Vec<String>) {
+    let fallback = |warning: Option<String>| {
+        let (config, mut warnings) = resolve(RawConfig::default(), home, ui);
+        if let Some(warning) = warning {
+            warnings.insert(0, warning);
+        }
+        (config, warnings)
+    };
+
+    match std::fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => {
+            return fallback(Some(format!(
+                "{} is not a regular file; using defaults",
+                path.display()
+            )));
+        }
+        Ok(meta) if meta.len() > MAX_CONFIG_BYTES => {
+            return fallback(Some(format!(
+                "{} is larger than {} bytes; using defaults",
+                path.display(),
+                MAX_CONFIG_BYTES
+            )));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return fallback(None);
+        }
+        Err(err) => {
+            return fallback(Some(format!(
+                "cannot read {}: {err}; using defaults",
+                path.display()
+            )));
+        }
+    }
+
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_with_ui(&text, home, ui),
+        Err(err) => fallback(Some(format!(
+            "cannot read {}: {err}; using defaults",
+            path.display()
+        ))),
+    }
+}
+
+/// Parse configuration text without session-wide tokens. Test-only helper.
+#[cfg(test)]
+pub fn parse_str(text: &str, home: &Path) -> (Config, Vec<String>) {
+    parse_with_ui(text, home, &UiTokens::default())
+}
+
+fn parse_with_ui(text: &str, home: &Path, ui: &UiTokens) -> (Config, Vec<String>) {
+    match serde_yaml_ng::from_str::<RawConfig>(text) {
+        Ok(raw) => resolve(raw, home, ui),
+        Err(err) => {
+            let (config, mut warnings) = resolve(RawConfig::default(), home, ui);
+            warnings.insert(0, format!("invalid YAML ({err}); using defaults"));
+            (config, warnings)
+        }
+    }
+}
+
+fn resolve(raw: RawConfig, home: &Path, ui: &UiTokens) -> (Config, Vec<String>) {
+    let defaults = Config::default();
+    let mut warnings = Vec::new();
+
+    let raw_colors = raw.colors.unwrap_or_default();
+    let global_accent = sessiond_color(ui.accent.as_deref(), "config.ui.accent", &mut warnings);
+    let global_foreground = sessiond_color(
+        ui.foreground.as_deref(),
+        "config.ui.foreground",
+        &mut warnings,
+    );
+    let global_muted = sessiond_color(ui.muted.as_deref(), "config.ui.muted", &mut warnings);
+    let global_background = sessiond_color(
+        ui.background.as_deref(),
+        "config.ui.background",
+        &mut warnings,
+    );
+    let global_border = sessiond_color(ui.border.as_deref(), "config.ui.border", &mut warnings);
+
+    let colors = Colors {
+        background: color_with_global(
+            raw_colors.background.as_deref(),
+            global_background,
+            defaults.colors.background,
+            "colors.background",
+            &mut warnings,
+        ),
+        foreground: color_with_global(
+            raw_colors.foreground.as_deref(),
+            global_foreground,
+            defaults.colors.foreground,
+            "colors.foreground",
+            &mut warnings,
+        ),
+        primary: color_with_global(
+            raw_colors.primary.as_deref(),
+            global_accent,
+            defaults.colors.primary,
+            "colors.primary",
+            &mut warnings,
+        ),
+        secondary: color_with_global(
+            raw_colors.secondary.as_deref(),
+            global_muted,
+            defaults.colors.secondary,
+            "colors.secondary",
+            &mut warnings,
+        ),
+        border: color_with_global(
+            raw_colors.border.as_deref(),
+            global_border,
+            defaults.colors.border,
+            "colors.border",
+            &mut warnings,
+        ),
+        shadow: optional_color(raw_colors.shadow.as_deref(), "colors.shadow", &mut warnings),
+    };
+
+    let raw_typo = raw.typography.unwrap_or_default();
+    let mut family = raw_typo
+        .family
+        .filter(|f| !f.trim().is_empty())
+        .unwrap_or_else(|| defaults.typography.family.clone())
+        .trim()
+        .to_owned();
+    if family.chars().count() > 128 {
+        warnings.push("typography.family is too long; truncating".to_owned());
+        family = family.chars().take(128).collect();
+    }
+    let typography = Typography {
+        family,
+        acronym_size: float_in_range(
+            raw_typo.acronym_size,
+            defaults.typography.acronym_size,
+            6.0,
+            512.0,
+            "typography.acronym_size",
+            &mut warnings,
+        ),
+        full_name_size: float_in_range(
+            raw_typo.full_name_size,
+            defaults.typography.full_name_size,
+            6.0,
+            512.0,
+            "typography.full_name_size",
+            &mut warnings,
+        ),
+        acronym_weight: weight(
+            raw_typo.acronym_weight.as_deref(),
+            defaults.typography.acronym_weight,
+            "typography.acronym_weight",
+            &mut warnings,
+        ),
+        full_name_weight: weight(
+            raw_typo.full_name_weight.as_deref(),
+            defaults.typography.full_name_weight,
+            "typography.full_name_weight",
+            &mut warnings,
+        ),
+    };
+
+    let raw_icon = raw.icon.unwrap_or_default();
+    let icon = Icon {
+        path: raw_icon
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("none"))
+            .map(|p| expand_path(p, home)),
+    };
+
+    let raw_geo = raw.geometry.unwrap_or_default();
+    let width = int_in_range(
+        raw_geo.width,
+        defaults.geometry.width,
+        80,
+        4096,
+        "geometry.width",
+        &mut warnings,
+    );
+    let height = int_in_range(
+        raw_geo.height,
+        defaults.geometry.height,
+        40,
+        2048,
+        "geometry.height",
+        &mut warnings,
+    );
+    // Keep at least 8 logical pixels of usable content area.
+    let max_padding = ((width.min(height) - 8).max(0)) / 2;
+    let padding = int_in_range(
+        raw_geo.padding,
+        defaults.geometry.padding.min(max_padding),
+        0,
+        max_padding,
+        "geometry.padding",
+        &mut warnings,
+    );
+    let radius = int_in_range(
+        raw_geo.radius,
+        defaults.geometry.radius.min(height / 2),
+        0,
+        height / 2,
+        "geometry.radius",
+        &mut warnings,
+    );
+    let icon_container_size = int_in_range(
+        raw_geo.icon_container_size,
+        defaults
+            .geometry
+            .icon_container_size
+            .min(height - 2 * padding),
+        8,
+        (height - 2 * padding).max(8),
+        "geometry.icon_container_size",
+        &mut warnings,
+    );
+    let icon_size = int_in_range(
+        raw_geo.icon_size,
+        defaults.geometry.icon_size.min(icon_container_size),
+        4,
+        icon_container_size,
+        "geometry.icon_size",
+        &mut warnings,
+    );
+    let spacing = int_in_range(
+        raw_geo.spacing,
+        defaults.geometry.spacing,
+        0,
+        width / 2,
+        "geometry.spacing",
+        &mut warnings,
+    );
+    let geometry = Geometry {
+        width,
+        height,
+        padding,
+        radius,
+        icon_container_size,
+        icon_size,
+        spacing,
+    };
+
+    let raw_pos = raw.position.unwrap_or_default();
+    let horizontal = raw_pos
+        .horizontal
+        .as_deref()
+        .map(|v| parse_horizontal(v, &mut warnings))
+        .unwrap_or(defaults.position.horizontal);
+    let vertical_raw = raw_pos.vertical.as_deref().or(raw_pos.anchor.as_deref());
+    let vertical = vertical_raw
+        .map(|v| parse_vertical(v, &mut warnings))
+        .unwrap_or(defaults.position.vertical);
+    let monitor = match raw_pos.monitor.as_deref().map(str::trim) {
+        None => defaults.position.monitor,
+        Some(v) if v.is_empty() || v.eq_ignore_ascii_case("focused") => Monitor::Focused,
+        Some(v) if v.chars().count() > 128 => {
+            warnings.push("position.monitor is too long; using focused monitor".to_owned());
+            Monitor::Focused
+        }
+        Some(v) => Monitor::Named(v.to_owned()),
+    };
+    let position = Position {
+        horizontal,
+        vertical,
+        x: int_in_range(
+            raw_pos.x,
+            defaults.position.x,
+            -16384,
+            16384,
+            "position.x",
+            &mut warnings,
+        ),
+        y: int_in_range(
+            raw_pos.y,
+            defaults.position.y,
+            -16384,
+            16384,
+            "position.y",
+            &mut warnings,
+        ),
+        monitor,
+    };
+
+    let raw_anim = raw.animation.unwrap_or_default();
+    let kind = raw_anim
+        .kind
+        .as_deref()
+        .map(|v| parse_animation(v, &mut warnings))
+        .unwrap_or(defaults.animation.kind);
+    let animation_duration = match raw_anim.duration_ms {
+        None => defaults.animation.duration_ms,
+        Some(v) if v < 0 => {
+            warnings.push("animation.duration_ms is negative; using default".to_owned());
+            defaults.animation.duration_ms
+        }
+        Some(v) => (v as u64).min(5000),
+    };
+    let animation = Animation {
+        kind,
+        duration_ms: animation_duration,
+    };
+
+    let raw_timer = raw.timer.unwrap_or_default();
+    let timer_ms = match raw_timer.duration_ms {
+        None => defaults.timer.duration_ms,
+        Some(v) if v <= 0 => {
+            warnings.push("timer.duration_ms must be positive; using default".to_owned());
+            defaults.timer.duration_ms
+        }
+        Some(v) => (v as u64).min(60000),
+    };
+
+    (
+        Config {
+            colors,
+            typography,
+            icon,
+            geometry,
+            position,
+            animation,
+            timer: Timer {
+                duration_ms: timer_ms,
+            },
+        },
+        warnings,
+    )
+}
+
+/// Parses one `config.ui` colour token.
+///
+/// Empty tokens mean "unset". An invalid token is reported and ignored so a
+/// bad daemon value can never prevent the OSD from rendering.
+fn sessiond_color(raw: Option<&str>, field: &str, warnings: &mut Vec<String>) -> Option<Color> {
+    let value = raw?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if value.eq_ignore_ascii_case("none") || value.eq_ignore_ascii_case("transparent") {
+        return Some(Color::TRANSPARENT);
+    }
+    match Color::parse(value) {
+        Ok(color) => Some(color),
+        Err(err) => {
+            warnings.push(format!("sessiond {field}: {err}; ignoring"));
+            None
+        }
+    }
+}
+
+/// Resolves one colour field against the YAML layer and session-wide tokens.
+///
+/// Precedence is: a distinct YAML value, then the `config.ui` token, then the
+/// built-in default. A YAML value equal to the built-in default is treated as
+/// "unset" because the shipped example file spells out those defaults; this is
+/// the same rule the launcher and topbar use, and it lets session-wide tokens
+/// reach an unchanged local file.
+fn color_with_global(
+    raw: Option<&str>,
+    global: Option<Color>,
+    default: Color,
+    field: &str,
+    warnings: &mut Vec<String>,
+) -> Color {
+    let Some(value) = raw else {
+        return global.unwrap_or(default);
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        return global.unwrap_or(default);
+    }
+    let explicit =
+        if value.eq_ignore_ascii_case("none") || value.eq_ignore_ascii_case("transparent") {
+            Color::TRANSPARENT
+        } else {
+            match Color::parse(value) {
+                Ok(color) => color,
+                Err(err) => {
+                    let fallback = global.unwrap_or(default);
+                    warnings.push(format!("{field}: {err}; using {fallback:?}"));
+                    return fallback;
+                }
+            }
+        };
+    if explicit == default {
+        global.unwrap_or(default)
+    } else {
+        explicit
+    }
+}
+
+fn optional_color(raw: Option<&str>, field: &str, warnings: &mut Vec<String>) -> Option<Color> {
+    let value = raw?.trim();
+    if value.is_empty()
+        || value.eq_ignore_ascii_case("none")
+        || value.eq_ignore_ascii_case("transparent")
+    {
+        return None;
+    }
+    match Color::parse(value) {
+        Ok(color) if !color.is_transparent() => Some(color),
+        Ok(_) => None,
+        Err(err) => {
+            warnings.push(format!("{field}: {err}; shadow disabled"));
+            None
+        }
+    }
+}
+
+fn int_in_range(
+    raw: Option<i64>,
+    default: i32,
+    min: i32,
+    max: i32,
+    field: &str,
+    warnings: &mut Vec<String>,
+) -> i32 {
+    let Some(value) = raw else {
+        return default;
+    };
+    if value < i64::from(min) || value > i64::from(max) {
+        warnings.push(format!(
+            "{field}: {value} out of range [{min}, {max}]; clamping"
+        ));
+        value.clamp(i64::from(min), i64::from(max)) as i32
+    } else {
+        value as i32
+    }
+}
+
+fn float_in_range(
+    raw: Option<f64>,
+    default: f64,
+    min: f64,
+    max: f64,
+    field: &str,
+    warnings: &mut Vec<String>,
+) -> f64 {
+    let Some(value) = raw else {
+        return default;
+    };
+    if !value.is_finite() || value < min || value > max {
+        warnings.push(format!(
+            "{field}: {value} out of range [{min}, {max}]; clamping"
+        ));
+        if value.is_finite() {
+            value.clamp(min, max)
+        } else {
+            default
+        }
+    } else {
+        value
+    }
+}
+
+fn weight(raw: Option<&str>, default: i32, field: &str, warnings: &mut Vec<String>) -> i32 {
+    let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return default;
+    };
+    let lowered = value.to_ascii_lowercase().replace(['_', ' '], "-");
+    let named = match lowered.as_str() {
+        "thin" | "hairline" => Some(100),
+        "ultralight" | "extra-light" | "ultra-light" => Some(200),
+        "light" => Some(300),
+        "semilight" | "semi-light" | "demilight" => Some(350),
+        "book" => Some(380),
+        "normal" | "regular" => Some(400),
+        "medium" => Some(500),
+        "semibold" | "semi-bold" | "demibold" => Some(600),
+        "bold" => Some(700),
+        "ultrabold" | "extra-bold" | "ultra-bold" => Some(800),
+        "heavy" | "black" => Some(900),
+        "ultraheavy" | "ultra-heavy" => Some(1000),
+        _ => None,
+    };
+    if let Some(weight) = named {
+        return weight;
+    }
+    match value.parse::<i32>() {
+        Ok(weight) if (1..=1000).contains(&weight) => weight,
+        _ => {
+            warnings.push(format!(
+                "{field}: `{value}` is not a valid weight; using {default}"
+            ));
+            default
+        }
+    }
+}
+
+fn parse_horizontal(value: &str, warnings: &mut Vec<String>) -> Horizontal {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "left" => Horizontal::Left,
+        "center" | "centre" => Horizontal::Center,
+        "right" => Horizontal::Right,
+        other => {
+            warnings.push(format!(
+                "position.horizontal: `{other}` is invalid; using center"
+            ));
+            Horizontal::Center
+        }
+    }
+}
+
+fn parse_vertical(value: &str, warnings: &mut Vec<String>) -> Vertical {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "top" => Vertical::Top,
+        "center" | "centre" | "middle" => Vertical::Center,
+        "bottom" => Vertical::Bottom,
+        other => {
+            warnings.push(format!(
+                "position.vertical: `{other}` is invalid; using top"
+            ));
+            Vertical::Top
+        }
+    }
+}
+
+fn parse_animation(value: &str, warnings: &mut Vec<String>) -> AnimationKind {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "fade" => AnimationKind::Fade,
+        "slide" => AnimationKind::Slide,
+        "none" | "disabled" | "off" => AnimationKind::None,
+        other => {
+            warnings.push(format!("animation.kind: `{other}` is invalid; using fade"));
+            AnimationKind::Fade
+        }
+    }
+}
+
+/// Expand a leading `~` or `~/` against the supplied home directory.
+pub fn expand_path(path: &str, home: &Path) -> PathBuf {
+    let path = path.trim();
+    if path == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = path.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn home() -> PathBuf {
+        PathBuf::from("/home/test")
+    }
+
+    fn parse(text: &str) -> (Config, Vec<String>) {
+        parse_str(text, &home())
+    }
+
+    fn parse_with_tokens(text: &str, ui: &UiTokens) -> (Config, Vec<String>) {
+        parse_with_ui(text, &home(), ui)
+    }
+
+    fn tokens() -> UiTokens {
+        UiTokens {
+            accent: Some("#8BC7A0".to_owned()),
+            foreground: Some("#E8E8E8".to_owned()),
+            muted: Some("#B0B0B0".to_owned()),
+            background: Some("#101010".to_owned()),
+            border: Some("#333333".to_owned()),
+        }
+    }
+
+    #[test]
+    fn sessiond_tokens_apply_to_an_absent_config() {
+        let (cfg, warnings) = parse_with_tokens("{}", &tokens());
+        assert_eq!(cfg.colors.primary, Color::parse("#8BC7A0").unwrap());
+        assert_eq!(cfg.colors.foreground, Color::parse("#E8E8E8").unwrap());
+        assert_eq!(cfg.colors.secondary, Color::parse("#B0B0B0").unwrap());
+        assert_eq!(cfg.colors.background, Color::parse("#101010").unwrap());
+        assert_eq!(cfg.colors.border, Color::parse("#333333").unwrap());
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn yaml_default_values_inherit_sessiond_tokens() {
+        // The shipped example spells out the built-in defaults. Those values
+        // must not mask the session-wide token.
+        let text = "colors:\n  primary: \"#89B4FA\"\n  foreground: \"#E6E8EF\"\n";
+        let (cfg, warnings) = parse_with_tokens(text, &tokens());
+        assert_eq!(cfg.colors.primary, Color::parse("#8BC7A0").unwrap());
+        assert_eq!(cfg.colors.foreground, Color::parse("#E8E8E8").unwrap());
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn distinct_yaml_colours_override_sessiond_tokens() {
+        let text = "colors:\n  primary: \"#FF9900\"\n  border: \"none\"\n";
+        let (cfg, warnings) = parse_with_tokens(text, &tokens());
+        assert_eq!(cfg.colors.primary, Color::parse("#FF9900").unwrap());
+        assert!(cfg.colors.border.is_transparent());
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn unset_and_invalid_sessiond_tokens_fall_back() {
+        let ui = UiTokens {
+            accent: Some(String::new()),
+            foreground: Some("not-a-colour".to_owned()),
+            ..UiTokens::default()
+        };
+        let (cfg, warnings) = parse_with_tokens("{}", &ui);
+        assert_eq!(cfg.colors.primary, Config::default().colors.primary);
+        assert_eq!(cfg.colors.foreground, Config::default().colors.foreground);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("config.ui.foreground"));
+    }
+
+    #[test]
+    fn a_local_ui_block_is_not_a_token_source() {
+        // Global tokens travel only through sessiond. A leftover `ui:` block
+        // in the OSD file must be ignored entirely.
+        let text = "ui:\n  accent: \"#123456\"\n  foreground: \"#654321\"\n";
+        let (cfg, warnings) = parse(text);
+        assert_eq!(cfg.colors.primary, Config::default().colors.primary);
+        assert_eq!(cfg.colors.foreground, Config::default().colors.foreground);
+        assert!(warnings.is_empty());
+
+        let (cfg, _) = parse_with_tokens(text, &tokens());
+        assert_eq!(cfg.colors.primary, Color::parse("#8BC7A0").unwrap());
+        assert_eq!(cfg.colors.foreground, Color::parse("#E8E8E8").unwrap());
+    }
+
+    #[test]
+    fn sessiond_tokens_survive_a_malformed_yaml_file() {
+        let (cfg, warnings) = parse_with_tokens("colors: [not a map", &tokens());
+        assert_eq!(cfg.colors.primary, Color::parse("#8BC7A0").unwrap());
+        assert!(warnings[0].contains("invalid YAML"));
+    }
+
+    #[test]
+    fn defaults_are_sensible() {
+        let cfg = Config::default();
+        assert_eq!(cfg.geometry.width, 300);
+        assert_eq!(cfg.geometry.height, 90);
+        assert_eq!(cfg.animation.kind, AnimationKind::Fade);
+        assert_eq!(cfg.animation.duration_ms, 180);
+        assert_eq!(cfg.timer.duration_ms, 1200);
+        assert_eq!(cfg.position.vertical, Vertical::Top);
+        assert_eq!(cfg.position.horizontal, Horizontal::Center);
+        assert!(cfg.icon.path.is_none());
+        assert!(cfg.colors.shadow.is_none());
+    }
+
+    #[test]
+    fn empty_yaml_uses_defaults() {
+        let (cfg, warnings) = parse("{}");
+        assert_eq!(cfg, Config::default());
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn loads_all_fields() {
+        let (cfg, warnings) = parse(
+            r##"
+colors:
+  background: "#101010"
+  foreground: "#F0F0F0"
+  primary: "#FF8800"
+  secondary: "#CCCCCC"
+  border: "#333333"
+  shadow: "#00000066"
+typography:
+  family: "Noto Sans"
+  acronym_size: 32
+  full_name_size: 13
+  acronym_weight: 800
+  full_name_weight: light
+icon:
+  path: "~/.config/osd/kb.png"
+geometry:
+  width: 320
+  height: 96
+  padding: 12
+  radius: 20
+  icon_container_size: 60
+  icon_size: 34
+  spacing: 10
+position:
+  horizontal: right
+  vertical: bottom
+  x: 8
+  y: 12
+  monitor: "eDP-1"
+animation:
+  type: slide
+  duration_ms: 250
+timer:
+  duration_ms: 2000
+"##,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.colors.background, Color::parse("#101010").unwrap());
+        assert_eq!(cfg.colors.shadow, Color::parse("#00000066").ok());
+        assert_eq!(cfg.typography.family, "Noto Sans");
+        assert_eq!(cfg.typography.acronym_weight, 800);
+        assert_eq!(cfg.typography.full_name_weight, 300);
+        assert_eq!(
+            cfg.icon.path,
+            Some(PathBuf::from("/home/test/.config/osd/kb.png"))
+        );
+        assert_eq!(cfg.geometry.radius, 20);
+        assert_eq!(cfg.position.horizontal, Horizontal::Right);
+        assert_eq!(cfg.position.vertical, Vertical::Bottom);
+        assert_eq!(cfg.position.monitor, Monitor::Named("eDP-1".into()));
+        assert_eq!(cfg.animation.kind, AnimationKind::Slide);
+        assert_eq!(cfg.animation.duration_ms, 250);
+        assert_eq!(cfg.timer.duration_ms, 2000);
+    }
+
+    #[test]
+    fn anchor_is_accepted_as_vertical_fallback() {
+        let (cfg, _) = parse("position:\n  anchor: bottom\n  horizontal: left\n");
+        assert_eq!(cfg.position.vertical, Vertical::Bottom);
+        assert_eq!(cfg.position.horizontal, Horizontal::Left);
+    }
+
+    #[test]
+    fn invalid_colors_fall_back_individually() {
+        let (cfg, warnings) =
+            parse("colors:\n  background: \"oops\"\n  foreground: \"#fff\"\n  border: \"none\"\n");
+        assert_eq!(cfg.colors.background, Config::default().colors.background);
+        assert_eq!(cfg.colors.foreground, Color::parse("#ffffff").unwrap());
+        assert!(cfg.colors.border.is_transparent());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("colors.background"));
+    }
+
+    #[test]
+    fn invalid_animation_falls_back_to_fade() {
+        let (cfg, warnings) = parse("animation:\n  type: sparkle\n");
+        assert_eq!(cfg.animation.kind, AnimationKind::Fade);
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn invalid_position_falls_back() {
+        let (cfg, warnings) = parse("position:\n  horizontal: sideways\n  vertical: upwards\n");
+        assert_eq!(cfg.position.horizontal, Horizontal::Center);
+        assert_eq!(cfg.position.vertical, Vertical::Top);
+        assert_eq!(warnings.len(), 2);
+    }
+
+    #[test]
+    fn invalid_timer_values_fall_back_or_clamp() {
+        let (cfg, warnings) = parse("timer:\n  duration_ms: 0\n");
+        assert_eq!(cfg.timer.duration_ms, 1200);
+        assert_eq!(warnings.len(), 1);
+
+        let (cfg, warnings) = parse("timer:\n  duration_ms: -5\n");
+        assert_eq!(cfg.timer.duration_ms, 1200);
+        assert_eq!(warnings.len(), 1);
+
+        let (cfg, warnings) = parse("timer:\n  duration_ms: 999999\n");
+        assert_eq!(cfg.timer.duration_ms, 60000);
+        assert_eq!(warnings.len(), 0);
+    }
+
+    #[test]
+    fn invalid_weights_fall_back() {
+        let (cfg, warnings) = parse("typography:\n  acronym_weight: chunky\n");
+        assert_eq!(cfg.typography.acronym_weight, 700);
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn geometry_is_clamped_consistently() {
+        let (cfg, warnings) = parse(
+            "geometry:\n  width: 20\n  height: 20\n  padding: 100\n  icon_container_size: 1000\n  icon_size: 2000\n  spacing: 9999\n",
+        );
+        assert_eq!(cfg.geometry.width, 80);
+        assert_eq!(cfg.geometry.height, 40);
+        assert_eq!(cfg.geometry.padding, 16);
+        assert!(cfg.geometry.icon_container_size <= cfg.geometry.height - 2 * cfg.geometry.padding);
+        assert!(cfg.geometry.icon_size <= cfg.geometry.icon_container_size);
+        assert_eq!(cfg.geometry.spacing, 40);
+        assert!(!warnings.is_empty());
+    }
+
+    #[test]
+    fn malformed_yaml_falls_back_to_defaults() {
+        let (cfg, warnings) = parse("colors: [this is not a map");
+        assert_eq!(cfg, Config::default());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("invalid YAML"));
+    }
+
+    #[test]
+    fn wrong_scalar_type_falls_back_to_defaults() {
+        let (cfg, warnings) = parse("geometry:\n  width: wide\n");
+        assert_eq!(cfg, Config::default());
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn shadow_none_disables_shadow() {
+        let (cfg, warnings) = parse("colors:\n  shadow: none\n");
+        assert!(cfg.colors.shadow.is_none());
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn monitor_defaults_to_focused() {
+        let (cfg, _) = parse("position:\n  monitor: focused\n");
+        assert_eq!(cfg.position.monitor, Monitor::Focused);
+        let (cfg, _) = parse("position:\n  monitor: \"\"\n");
+        assert_eq!(cfg.position.monitor, Monitor::Focused);
+    }
+
+    #[test]
+    fn expands_home_paths() {
+        assert_eq!(
+            expand_path("~/x.png", &home()),
+            PathBuf::from("/home/test/x.png")
+        );
+        assert_eq!(expand_path("~", &home()), PathBuf::from("/home/test"));
+        assert_eq!(
+            expand_path("/abs/x.png", &home()),
+            PathBuf::from("/abs/x.png")
+        );
+        assert_eq!(
+            expand_path("relative.png", &home()),
+            PathBuf::from("relative.png")
+        );
+    }
+
+    #[test]
+    fn parses_all_colour_formats() {
+        assert_eq!(
+            Color::parse("#abc").unwrap(),
+            Color {
+                r: 0xaa,
+                g: 0xbb,
+                b: 0xcc,
+                a: 0xff
+            }
+        );
+        assert_eq!(
+            Color::parse("#abcd").unwrap(),
+            Color {
+                r: 0xaa,
+                g: 0xbb,
+                b: 0xcc,
+                a: 0xdd
+            }
+        );
+        assert_eq!(
+            Color::parse("#11223344").unwrap(),
+            Color {
+                r: 0x11,
+                g: 0x22,
+                b: 0x33,
+                a: 0x44
+            }
+        );
+        assert!(Color::parse("112233").is_err());
+        assert!(Color::parse("#12345").is_err());
+        assert!(Color::parse("#gggggg").is_err());
+        assert!(Color::parse("#１２３").is_err());
+    }
+
+    #[test]
+    fn missing_file_returns_defaults_without_warning() {
+        let dir = std::env::temp_dir().join(format!("osd-config-test-{}", std::process::id()));
+        let path = dir.join("does-not-exist.yaml");
+        let (cfg, warnings) = load_with_ui(&path, &home(), &UiTokens::default());
+        assert_eq!(cfg, Config::default());
+        assert!(warnings.is_empty());
+    }
+}
