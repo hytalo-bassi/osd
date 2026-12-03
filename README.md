@@ -1,6 +1,7 @@
 # osd
 
-A small, native Wayland OSD for keyboard-layout notifications.
+A small, native Wayland OSD for keyboard-layout, volume, and brightness
+notifications.
 
 `osd` draws a transient rounded panel with an icon, a layout acronym, and the
 full layout name. It is the `osd/` package of the theOS monorepo; commands in
@@ -95,6 +96,8 @@ transient by design.
 ```text
 Usage:
   osd [OPTIONS] keyboard-layout <ACRONYM> <FULL_NAME>
+  osd [OPTIONS] volume <0-100>
+  osd [OPTIONS] brightness <0-100>
   osd --help
   osd --version
 
@@ -109,8 +112,17 @@ Examples:
 ```sh
 osd keyboard-layout BR "Português (Brasil)"
 osd keyboard-layout US "English (US)"
+osd volume 73
+osd brightness 40
 osd --config ~/.config/osd/hidpi.yaml keyboard-layout DE "German"
 ```
+
+`volume` and `brightness` take a single `0-100` percentage. Values above 100
+(over-volume) are clamped; non-numeric or negative values are a usage error.
+Both share one vertical layout: a large stateful icon on top (a sun that grows
+rays for brightness, a speaker that gains wave arcs for volume), a thin slider
+whose filled portion tracks the percentage, and the real percentage centered
+underneath.
 
 The acronym and full name are trimmed, must be non-empty, must not contain
 control characters, and are length-limited. Long names are ellipsized at the
@@ -135,6 +147,9 @@ schema. The main sections are:
   (`top|center|bottom`), `x`, `y`, and `monitor` (`focused` or an output name).
 - `animation`: `kind` (`fade|slide|none`) and `duration_ms`.
 - `timer.duration_ms`: how long the OSD remains visible after the latest update.
+- `level`: volume/brightness layout (size, radius, icon, slider, percent text,
+  and the brightness `warm` tint). The slider `fill` inherits
+  `config.ui.accent` exactly like `colors.primary`.
 
 `position.anchor` is accepted as a legacy alias for `position.vertical`.
 
@@ -196,6 +211,23 @@ Mod+Space {
     switch-layout "next"
     spawn "osd" "keyboard-layout" "BR" "Português (Brasil)"
 }
+```
+
+See [`examples/niri-config.kdl`](examples/niri-config.kdl).
+
+For volume and brightness, install the value-reading helpers and bind the media
+keys (the helpers read the live value after the change, then call `osd`):
+
+```sh
+install -Dm755 examples/niri-volume-osd.sh     ~/.local/bin/niri-volume-osd
+install -Dm755 examples/niri-brightness-osd.sh ~/.local/bin/niri-brightness-osd
+```
+
+```kdl
+XF86AudioRaiseVolume  { spawn-sh "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+; ~/.local/bin/niri-volume-osd" }
+XF86AudioLowerVolume  { spawn-sh "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-; ~/.local/bin/niri-volume-osd" }
+XF86MonBrightnessUp   { spawn-sh "brightnessctl set +5%; ~/.local/bin/niri-brightness-osd" }
+XF86MonBrightnessDown { spawn-sh "brightnessctl set 5%-; ~/.local/bin/niri-brightness-osd" }
 ```
 
 See [`examples/niri-config.kdl`](examples/niri-config.kdl).

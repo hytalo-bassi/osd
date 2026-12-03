@@ -4,11 +4,14 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
-use crate::keyboard_layout::{Content, ContentError};
+use crate::content::KeyboardContent;
+use crate::level::{LevelContent, LevelError, LevelKind};
 
 pub const USAGE: &str = "\
 Usage:
   osd [OPTIONS] keyboard-layout <ACRONYM> <FULL_NAME>
+  osd [OPTIONS] volume <0-100>
+  osd [OPTIONS] brightness <0-100>
   osd --help
   osd --version
 
@@ -19,11 +22,14 @@ Options:
 
 Examples:
   osd keyboard-layout BR \"Português (Brasil)\"
+  osd volume 73
+  osd brightness 40
   osd --config ~/.config/osd/test.yaml keyboard-layout US \"English (US)\"";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    KeyboardLayout(Content),
+    KeyboardLayout(KeyboardContent),
+    Level(LevelContent),
     Help,
     Version,
 }
@@ -46,10 +52,16 @@ pub enum CliError {
     MissingOptionValue(String),
     #[error("`keyboard-layout` requires an acronym and a full layout name")]
     MissingLayoutArguments,
+    #[error("`{0}` requires a percentage from 0 to 100")]
+    MissingLevelArgument(String),
+    #[error("`{0}` percentage `{1}` is not a number from 0 to 100")]
+    InvalidLevelPercent(String, String),
     #[error("unexpected argument `{0}`")]
     UnexpectedArgument(String),
     #[error(transparent)]
-    InvalidContent(#[from] ContentError),
+    InvalidContent(#[from] crate::keyboard_layout::ContentError),
+    #[error(transparent)]
+    InvalidLevel(#[from] LevelError),
 }
 
 /// Parse arguments *without* the program name.
@@ -112,7 +124,24 @@ where
             if rest.len() > 2 {
                 return Err(CliError::UnexpectedArgument(rest[2].clone()));
             }
-            Command::KeyboardLayout(Content::new(rest[0].clone(), rest[1].clone())?)
+            Command::KeyboardLayout(KeyboardContent::new(rest[0].clone(), rest[1].clone())?)
+        }
+        "volume" | "brightness" => {
+            let kind = if args[index] == "volume" {
+                LevelKind::Volume
+            } else {
+                LevelKind::Brightness
+            };
+            let name = args[index].clone();
+            let rest = &args[index + 1..];
+            if rest.is_empty() {
+                return Err(CliError::MissingLevelArgument(name));
+            }
+            if rest.len() > 1 {
+                return Err(CliError::UnexpectedArgument(rest[1].clone()));
+            }
+            let percent = parse_percent(&name, &rest[0])?;
+            Command::Level(LevelContent::new(kind, percent))
         }
         "help" => Command::Help,
         "version" => Command::Version,
@@ -122,9 +151,24 @@ where
     Ok(Args { config, command })
 }
 
+/// Parse a `0..=100` percentage, accepting values above 100 by clamping them
+/// (a helper may report 150% for over-volume) but rejecting non-numbers and
+/// negatives.
+fn parse_percent(name: &str, raw: &str) -> Result<u8, CliError> {
+    let value: i64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| CliError::InvalidLevelPercent(name.to_owned(), raw.to_owned()))?;
+    if value < 0 {
+        return Err(CliError::InvalidLevelPercent(name.to_owned(), raw.to_owned()));
+    }
+    Ok(value.min(100) as u8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keyboard_layout::ContentError;
 
     fn parse_str(args: &[&str]) -> Result<Args, CliError> {
         parse(args.iter().copied())
@@ -136,7 +180,7 @@ mod tests {
         assert_eq!(args.config, None);
         assert_eq!(
             args.command,
-            Command::KeyboardLayout(Content {
+            Command::KeyboardLayout(KeyboardContent {
                 acronym: "BR".into(),
                 full_name: "Português (Brasil)".into()
             })
@@ -236,5 +280,49 @@ mod tests {
             parse_str(&["keyboard-layout", "", "Brasil"]).unwrap_err(),
             CliError::InvalidContent(ContentError::EmptyAcronym)
         ));
+    }
+
+    #[test]
+    fn parses_volume_and_brightness() {
+        assert_eq!(
+            parse_str(&["volume", "73"]).unwrap().command,
+            Command::Level(LevelContent::new(LevelKind::Volume, 73))
+        );
+        assert_eq!(
+            parse_str(&["brightness", "40"]).unwrap().command,
+            Command::Level(LevelContent::new(LevelKind::Brightness, 40))
+        );
+    }
+
+    #[test]
+    fn clamps_over_100_and_accepts_zero() {
+        assert_eq!(
+            parse_str(&["volume", "150"]).unwrap().command,
+            Command::Level(LevelContent::new(LevelKind::Volume, 100))
+        );
+        assert_eq!(
+            parse_str(&["brightness", "0"]).unwrap().command,
+            Command::Level(LevelContent::new(LevelKind::Brightness, 0))
+        );
+    }
+
+    #[test]
+    fn rejects_bad_level_input() {
+        assert_eq!(
+            parse_str(&["volume"]).unwrap_err(),
+            CliError::MissingLevelArgument("volume".into())
+        );
+        assert_eq!(
+            parse_str(&["brightness", "abc"]).unwrap_err(),
+            CliError::InvalidLevelPercent("brightness".into(), "abc".into())
+        );
+        assert_eq!(
+            parse_str(&["volume", "-5"]).unwrap_err(),
+            CliError::InvalidLevelPercent("volume".into(), "-5".into())
+        );
+        assert_eq!(
+            parse_str(&["volume", "50", "extra"]).unwrap_err(),
+            CliError::UnexpectedArgument("extra".into())
+        );
     }
 }

@@ -7,10 +7,12 @@
 mod animation;
 mod cli;
 mod config;
+mod content;
 mod debug;
 mod icon;
 mod ipc;
 mod keyboard_layout;
+mod level;
 mod osd;
 mod renderer;
 mod sessiond;
@@ -20,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use cli::{Command, USAGE};
+use content::Content;
 use ipc::Delivery;
 
 fn main() -> ExitCode {
@@ -48,7 +51,15 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::KeyboardLayout(content) => {
-            if let Err(err) = run(content, parsed.config) {
+            if let Err(err) = run(Content::Keyboard(content), parsed.config) {
+                eprintln!("osd: {err}");
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Command::Level(content) => {
+            if let Err(err) = run(Content::Level(content), parsed.config) {
                 eprintln!("osd: {err}");
                 ExitCode::FAILURE
             } else {
@@ -59,7 +70,7 @@ fn main() -> ExitCode {
 }
 
 fn run(
-    content: keyboard_layout::Content,
+    content: Content,
     config_override: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let home = home_dir();

@@ -205,6 +205,43 @@ pub struct Timer {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct LevelSlider {
+    pub width: i32,
+    pub height: i32,
+    pub radius: i32,
+    pub gap: i32,
+    pub track: Color,
+    pub fill: Color,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LevelText {
+    pub size: f64,
+    pub weight: i32,
+    pub gap: i32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LevelColors {
+    /// Colour the brightness sun lerps toward at 100%.
+    pub warm: Color,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LevelConfig {
+    pub width: i32,
+    pub height: i32,
+    pub padding: i32,
+    pub radius: i32,
+    pub icon_container_size: i32,
+    pub icon_size: i32,
+    pub slider: LevelSlider,
+    pub text: LevelText,
+    pub brightness: LevelColors,
+    pub volume_show_mute_mark: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub colors: Colors,
     pub typography: Typography,
@@ -213,6 +250,7 @@ pub struct Config {
     pub position: Position,
     pub animation: Animation,
     pub timer: Timer,
+    pub level: LevelConfig,
 }
 
 impl Default for Config {
@@ -255,6 +293,31 @@ impl Default for Config {
                 duration_ms: 180,
             },
             timer: Timer { duration_ms: 1200 },
+            level: LevelConfig {
+                width: 220,
+                height: 220,
+                padding: 20,
+                radius: 28,
+                icon_container_size: 120,
+                icon_size: 84,
+                slider: LevelSlider {
+                    width: 150,
+                    height: 6,
+                    radius: 3,
+                    gap: 16,
+                    track: Color::parse("#313543").unwrap(),
+                    fill: Color::parse("#89B4FA").unwrap(),
+                },
+                text: LevelText {
+                    size: 16.0,
+                    weight: 600,
+                    gap: 10,
+                },
+                brightness: LevelColors {
+                    warm: Color::parse("#FFD479").unwrap(),
+                },
+                volume_show_mute_mark: true,
+            },
         }
     }
 }
@@ -272,6 +335,7 @@ struct RawConfig {
     position: Option<RawPosition>,
     animation: Option<RawAnimation>,
     timer: Option<RawTimer>,
+    level: Option<RawLevel>,
 }
 
 #[derive(Deserialize, Default)]
@@ -338,6 +402,46 @@ struct RawAnimation {
 #[serde(default)]
 struct RawTimer {
     duration_ms: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawLevel {
+    width: Option<i64>,
+    height: Option<i64>,
+    padding: Option<i64>,
+    radius: Option<i64>,
+    icon_container_size: Option<i64>,
+    icon_size: Option<i64>,
+    slider: Option<RawLevelSlider>,
+    text: Option<RawLevelText>,
+    brightness: Option<RawLevelBrightness>,
+    volume_show_mute_mark: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawLevelSlider {
+    width: Option<i64>,
+    height: Option<i64>,
+    radius: Option<i64>,
+    gap: Option<i64>,
+    track: Option<String>,
+    fill: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawLevelText {
+    size: Option<f64>,
+    weight: Option<String>,
+    gap: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawLevelBrightness {
+    warm: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -671,6 +775,9 @@ fn resolve(raw: RawConfig, home: &Path, ui: &UiTokens) -> (Config, Vec<String>) 
         Some(v) => (v as u64).min(60000),
     };
 
+    let raw_level = raw.level.unwrap_or_default();
+    let level = resolve_level(raw_level, &Config::default(), global_accent, home, &mut warnings);
+
     (
         Config {
             colors,
@@ -682,9 +789,110 @@ fn resolve(raw: RawConfig, home: &Path, ui: &UiTokens) -> (Config, Vec<String>) 
             timer: Timer {
                 duration_ms: timer_ms,
             },
+            level,
         },
         warnings,
     )
+}
+
+/// Resolve the optional `level:` block. The slider fill defaults to the
+/// session-wide accent (`config.ui.accent`) exactly like the keyboard OSD's
+/// `colors.primary`, so an unchanged config inherits the global accent.
+#[allow(clippy::too_many_arguments)]
+fn resolve_level(
+    raw: RawLevel,
+    defaults: &Config,
+    global_accent: Option<Color>,
+    _home: &Path,
+    warnings: &mut Vec<String>,
+) -> LevelConfig {
+    let d = &defaults.level;
+    let width = int_in_range(raw.width, d.width, 80, 2048, "level.width", warnings);
+    let height = int_in_range(raw.height, d.height, 80, 2048, "level.height", warnings);
+    let max_padding = ((width.min(height) - 8).max(0)) / 2;
+    let padding = int_in_range(
+        raw.padding,
+        d.padding.min(max_padding),
+        0,
+        max_padding,
+        "level.padding",
+        warnings,
+    );
+    let radius = int_in_range(
+        raw.radius,
+        d.radius.min(height / 2),
+        0,
+        height / 2,
+        "level.radius",
+        warnings,
+    );
+    let icon_container_size = int_in_range(
+        raw.icon_container_size,
+        d.icon_container_size.min(height - 2 * padding),
+        8,
+        (height - 2 * padding).max(8),
+        "level.icon_container_size",
+        warnings,
+    );
+    let icon_size = int_in_range(
+        raw.icon_size,
+        d.icon_size.min(icon_container_size),
+        4,
+        icon_container_size,
+        "level.icon_size",
+        warnings,
+    );
+
+    let raw_slider = raw.slider.unwrap_or_default();
+    let ds = &d.slider;
+    // Fill inherits the global accent when left at the built-in default, just
+    // like colors.primary; track inherits the border token via its default.
+    let fill = color_with_global(
+        raw_slider.fill.as_deref(),
+        global_accent,
+        ds.fill,
+        "level.slider.fill",
+        warnings,
+    );
+    let slider = LevelSlider {
+        width: int_in_range(raw_slider.width, ds.width, 4, width, "level.slider.width", warnings),
+        height: int_in_range(raw_slider.height, ds.height, 1, height, "level.slider.height", warnings),
+        radius: int_in_range(raw_slider.radius, ds.radius, 0, ds.height, "level.slider.radius", warnings),
+        gap: int_in_range(raw_slider.gap, ds.gap, 0, height, "level.slider.gap", warnings),
+        track: color_with_global(
+            raw_slider.track.as_deref(),
+            None,
+            ds.track,
+            "level.slider.track",
+            warnings,
+        ),
+        fill,
+    };
+
+    let raw_text = raw.text.unwrap_or_default();
+    let dt = &d.text;
+    let text = LevelText {
+        size: float_in_range(raw_text.size, dt.size, 6.0, 512.0, "level.text.size", warnings),
+        weight: weight(raw_text.weight.as_deref(), dt.weight, "level.text.weight", warnings),
+        gap: int_in_range(raw_text.gap, dt.gap, 0, height, "level.text.gap", warnings),
+    };
+
+    let raw_bright = raw.brightness.unwrap_or_default();
+    let warm = optional_color(raw_bright.warm.as_deref(), "level.brightness.warm", warnings)
+        .unwrap_or(d.brightness.warm);
+
+    LevelConfig {
+        width,
+        height,
+        padding,
+        radius,
+        icon_container_size,
+        icon_size,
+        slider,
+        text,
+        brightness: LevelColors { warm },
+        volume_show_mute_mark: raw.volume_show_mute_mark.unwrap_or(d.volume_show_mute_mark),
+    }
 }
 
 /// Parses one `config.ui` colour token.
@@ -1230,5 +1438,95 @@ timer:
         let (cfg, warnings) = load_with_ui(&path, &home(), &UiTokens::default());
         assert_eq!(cfg, Config::default());
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn level_defaults_match_builtin() {
+        let (cfg, warnings) = parse("{}");
+        assert_eq!(cfg.level, Config::default().level);
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn level_slider_fill_inherits_sessiond_accent() {
+        // An absent level block uses the global accent for the slider fill,
+        // exactly like colors.primary.
+        let (cfg, warnings) = parse_with_tokens("{}", &tokens());
+        assert_eq!(cfg.level.slider.fill, Color::parse("#8BC7A0").unwrap());
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn level_distinct_fill_overrides_accent() {
+        let (cfg, warnings) = parse_with_tokens(
+            "level:\n  slider:\n    fill: \"#FF9900\"\n",
+            &tokens(),
+        );
+        assert_eq!(cfg.level.slider.fill, Color::parse("#FF9900").unwrap());
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn loads_full_level_block() {
+        let (cfg, warnings) = parse(
+            r##"
+level:
+  width: 200
+  height: 200
+  padding: 18
+  radius: 24
+  icon_container_size: 110
+  icon_size: 80
+  slider:
+    width: 140
+    height: 8
+    radius: 4
+    gap: 14
+    track: "#222222"
+    fill: "#00FF00"
+  text:
+    size: 18
+    weight: 700
+    gap: 12
+  brightness:
+    warm: "#FFAA00"
+  volume_show_mute_mark: false
+"##,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.level.width, 200);
+        assert_eq!(cfg.level.height, 200);
+        assert_eq!(cfg.level.radius, 24);
+        assert_eq!(cfg.level.slider.width, 140);
+        assert_eq!(cfg.level.slider.height, 8);
+        assert_eq!(cfg.level.slider.fill, Color::parse("#00FF00").unwrap());
+        assert_eq!(cfg.level.slider.track, Color::parse("#222222").unwrap());
+        assert_eq!(cfg.level.text.size, 18.0);
+        assert_eq!(cfg.level.text.weight, 700);
+        assert_eq!(cfg.level.brightness.warm, Color::parse("#FFAA00").unwrap());
+        assert!(!cfg.level.volume_show_mute_mark);
+    }
+
+    #[test]
+    fn shipped_example_config_parses() {
+        // The documented example must always load without warnings.
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.example.yaml");
+        let (cfg, warnings) = load_with_ui(&path, &home(), &UiTokens::default());
+        assert!(warnings.is_empty(), "example warnings: {warnings:?}");
+        // Sanity: the level block is present and within bounds.
+        assert!(cfg.level.icon_size <= cfg.level.icon_container_size);
+        assert_eq!(cfg.level.slider.fill, Config::default().level.slider.fill);
+    }
+
+    #[test]
+    fn level_geometry_is_clamped() {
+        let (cfg, warnings) = parse(
+            "level:\n  width: 10\n  height: 10\n  padding: 999\n  icon_container_size: 5000\n  icon_size: 9000\n",
+        );
+        assert_eq!(cfg.level.width, 80);
+        assert_eq!(cfg.level.height, 80);
+        assert!(cfg.level.icon_size <= cfg.level.icon_container_size);
+        assert!(cfg.level.icon_container_size <= cfg.level.height - 2 * cfg.level.padding);
+        assert!(!warnings.is_empty());
     }
 }

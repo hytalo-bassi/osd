@@ -22,12 +22,15 @@ use std::time::Duration;
 
 use thiserror::Error;
 
+use crate::content::Content;
 use crate::debug_log;
-use crate::keyboard_layout::{Content, MAX_ACRONYM_CHARS, MAX_FULL_NAME_CHARS};
+use crate::keyboard_layout::{Content as KeyboardContent, MAX_ACRONYM_CHARS, MAX_FULL_NAME_CHARS};
+use crate::level::{LevelContent, LevelError, LevelKind};
 
 const MAGIC: &[u8; 4] = b"OSD1";
 const VERSION: u8 = 1;
 const KIND_KEYBOARD_LAYOUT: u8 = 1;
+const KIND_LEVEL: u8 = 2;
 const HEADER_LEN: usize = 10;
 const MAX_MESSAGE: usize = 1024;
 const ACK_OK: u8 = 1;
@@ -55,10 +58,22 @@ pub enum MessageError {
     InvalidUtf8,
     #[error(transparent)]
     InvalidContent(#[from] crate::keyboard_layout::ContentError),
+    #[error(transparent)]
+    InvalidLevel(#[from] LevelError),
 }
 
-/// Encode a keyboard-layout update.
+/// Encode a keyboard-layout or level update.
 pub fn encode(content: &Content) -> Result<Vec<u8>, MessageError> {
+    if let Some(kb) = content.as_keyboard() {
+        encode_keyboard(kb)
+    } else if let Some(level) = content.as_level() {
+        encode_level(level)
+    } else {
+        unreachable!("unsupported content type: {}", content.type_name())
+    }
+}
+
+fn encode_keyboard(content: &KeyboardContent) -> Result<Vec<u8>, MessageError> {
     content.validate()?;
     let acronym = content.acronym.as_bytes();
     let full_name = content.full_name.as_bytes();
@@ -83,7 +98,21 @@ pub fn encode(content: &Content) -> Result<Vec<u8>, MessageError> {
     Ok(out)
 }
 
-/// Decode and validate a keyboard-layout update.
+fn encode_level(content: &LevelContent) -> Result<Vec<u8>, MessageError> {
+    content.validate()?;
+    // Level payload reuses the two length slots: byte 6 = kind, byte 7 = percent,
+    // bytes 8..10 reserved (zero). Total message is exactly HEADER_LEN.
+    let mut out = Vec::with_capacity(HEADER_LEN);
+    out.extend_from_slice(MAGIC);
+    out.push(VERSION);
+    out.push(KIND_LEVEL);
+    out.push(content.kind.code());
+    out.push(content.percent);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    Ok(out)
+}
+
+/// Decode and validate a keyboard-layout or level update.
 pub fn decode(data: &[u8]) -> Result<Content, MessageError> {
     if data.len() < HEADER_LEN {
         return Err(MessageError::TooShort);
@@ -94,9 +123,14 @@ pub fn decode(data: &[u8]) -> Result<Content, MessageError> {
     if data[4] != VERSION {
         return Err(MessageError::UnsupportedVersion(data[4]));
     }
-    if data[5] != KIND_KEYBOARD_LAYOUT {
-        return Err(MessageError::UnknownKind(data[5]));
+    match data[5] {
+        KIND_KEYBOARD_LAYOUT => decode_keyboard(data).map(Content::Keyboard),
+        KIND_LEVEL => decode_level(data).map(Content::Level),
+        other => Err(MessageError::UnknownKind(other)),
     }
+}
+
+fn decode_keyboard(data: &[u8]) -> Result<KeyboardContent, MessageError> {
     let acronym_len = u16::from_le_bytes([data[6], data[7]]) as usize;
     let name_len = u16::from_le_bytes([data[8], data[9]]) as usize;
     if acronym_len == 0 || name_len == 0 {
@@ -121,7 +155,21 @@ pub fn decode(data: &[u8]) -> Result<Content, MessageError> {
     {
         return Err(MessageError::TooLarge);
     }
-    let content = Content { acronym, full_name };
+    let content = KeyboardContent { acronym, full_name };
+    content.validate()?;
+    Ok(content)
+}
+
+fn decode_level(data: &[u8]) -> Result<LevelContent, MessageError> {
+    // A level message is exactly HEADER_LEN bytes with reserved slots zero.
+    if data.len() != HEADER_LEN {
+        return Err(MessageError::BadLength);
+    }
+    if data[8] != 0 || data[9] != 0 {
+        return Err(MessageError::BadLength);
+    }
+    let kind = LevelKind::from_code(data[6])?;
+    let content = LevelContent::new(kind, data[7]);
     content.validate()?;
     Ok(content)
 }
@@ -379,12 +427,26 @@ fn read_message(stream: &mut UnixStream) -> Result<Content, MessageError> {
     stream
         .read_exact(&mut header)
         .map_err(|_| MessageError::TooShort)?;
-    let acronym_len = u16::from_le_bytes([header[6], header[7]]) as usize;
-    let name_len = u16::from_le_bytes([header[8], header[9]]) as usize;
-    let total = HEADER_LEN
-        .checked_add(acronym_len)
-        .and_then(|n| n.checked_add(name_len))
-        .ok_or(MessageError::BadLength)?;
+    // Validate magic/version/kind before trusting the length slots, since a
+    // level message reuses those slots for kind+percent rather than lengths.
+    if &header[0..4] != MAGIC {
+        return Err(MessageError::BadMagic);
+    }
+    if header[4] != VERSION {
+        return Err(MessageError::UnsupportedVersion(header[4]));
+    }
+    let total = match header[5] {
+        KIND_KEYBOARD_LAYOUT => {
+            let acronym_len = u16::from_le_bytes([header[6], header[7]]) as usize;
+            let name_len = u16::from_le_bytes([header[8], header[9]]) as usize;
+            HEADER_LEN
+                .checked_add(acronym_len)
+                .and_then(|n| n.checked_add(name_len))
+                .ok_or(MessageError::BadLength)?
+        }
+        KIND_LEVEL => HEADER_LEN,
+        other => return Err(MessageError::UnknownKind(other)),
+    };
     if total > MAX_MESSAGE {
         return Err(MessageError::TooLarge);
     }
@@ -444,7 +506,11 @@ mod tests {
     }
 
     fn content(acronym: &str, name: &str) -> Content {
-        Content::new(acronym, name).unwrap()
+        Content::Keyboard(KeyboardContent::new(acronym, name).unwrap())
+    }
+
+    fn level(kind: LevelKind, percent: u8) -> Content {
+        Content::Level(LevelContent::new(kind, percent))
     }
 
     #[test]
@@ -462,6 +528,95 @@ mod tests {
         assert_eq!(bytes[4], VERSION);
         assert_eq!(bytes[5], KIND_KEYBOARD_LAYOUT);
         assert_eq!(bytes.len(), HEADER_LEN + 2 + 12);
+    }
+
+    #[test]
+    fn level_roundtrips_for_both_kinds() {
+        for kind in [LevelKind::Volume, LevelKind::Brightness] {
+            for percent in [0, 1, 40, 73, 100] {
+                let c = level(kind, percent);
+                let bytes = encode(&c).unwrap();
+                assert_eq!(bytes.len(), HEADER_LEN);
+                assert_eq!(bytes[5], KIND_LEVEL);
+                assert_eq!(decode(&bytes).unwrap(), c);
+            }
+        }
+    }
+
+    #[test]
+    fn level_clamps_over_100_on_decode() {
+        // A raw 200 in the percent slot decodes clamped to 100.
+        let mut data = Vec::new();
+        data.extend_from_slice(MAGIC);
+        data.push(VERSION);
+        data.push(KIND_LEVEL);
+        data.push(LevelKind::Volume.code());
+        data.push(200);
+        data.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(
+            decode(&data).unwrap(),
+            level(LevelKind::Volume, 100)
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_level_messages() {
+        // Unknown kind code.
+        let mut bad = Vec::new();
+        bad.extend_from_slice(MAGIC);
+        bad.push(VERSION);
+        bad.push(KIND_LEVEL);
+        bad.push(9);
+        bad.push(50);
+        bad.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(decode(&bad).unwrap_err(), MessageError::InvalidLevel(LevelError::UnknownKind(9)));
+
+        // Non-zero reserved slot.
+        let mut bad = Vec::new();
+        bad.extend_from_slice(MAGIC);
+        bad.push(VERSION);
+        bad.push(KIND_LEVEL);
+        bad.push(LevelKind::Volume.code());
+        bad.push(50);
+        bad.extend_from_slice(&1u16.to_le_bytes());
+        assert_eq!(decode(&bad).unwrap_err(), MessageError::BadLength);
+
+        // Trailing byte on an otherwise valid level message.
+        let c = level(LevelKind::Brightness, 40);
+        let mut trailing = encode(&c).unwrap();
+        trailing.push(0);
+        assert_eq!(decode(&trailing).unwrap_err(), MessageError::BadLength);
+    }
+
+    #[test]
+    fn level_delivery_reaches_running_server() {
+        let base = temp_base();
+        let paths = SocketPaths::from_runtime_dir(&base);
+        let server = match deliver(&level(LevelKind::Volume, 42), &paths).unwrap() {
+            Delivery::Server(server) => server,
+            Delivery::Sent => panic!("expected to become server"),
+        };
+
+        let client_paths = paths.clone();
+        let handle = std::thread::spawn(move || {
+            deliver(&level(LevelKind::Brightness, 88), &client_paths)
+                .map(|d| matches!(d, Delivery::Sent))
+        });
+
+        let mut received = Vec::new();
+        for _ in 0..100 {
+            received.extend(server.accept_updates(4));
+            if !received.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(handle.join().unwrap().unwrap());
+        assert_eq!(received.last(), Some(&level(LevelKind::Brightness, 88)));
+
+        drop(server);
+        assert!(!paths.socket.exists());
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

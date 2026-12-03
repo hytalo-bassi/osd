@@ -22,7 +22,7 @@ use crate::animation::{Animation, FRAME_INTERVAL};
 use crate::config::{AnimationKind, Config, Horizontal, Monitor, Vertical};
 use crate::debug_log;
 use crate::ipc::Server;
-use crate::keyboard_layout::Content;
+use crate::content::Content;
 use crate::renderer::{self, RenderError, Renderer};
 use crate::wayland::{self as wl, BufferMapping};
 
@@ -129,6 +129,12 @@ pub struct Osd {
 }
 
 impl Osd {
+    /// Surface size for the current content: the keyboard strip geometry or the
+    /// square level panel, chosen by content kind.
+    fn size_for(config: &Config, content: &Content) -> (i32, i32) {
+        content.surface_size(config)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new(
         content: Content,
@@ -140,7 +146,7 @@ impl Osd {
         outputs: Vec<OutputInfo>,
         started: Instant,
     ) -> Result<Self, OsdError> {
-        let requested_size = (config.geometry.width, config.geometry.height);
+        let requested_size = Self::size_for(&config, &content);
         Ok(Self {
             renderer: Renderer::new(config.clone()),
             content,
@@ -241,6 +247,20 @@ impl Osd {
         self.layer = Some(layer);
         self.commit();
         debug_log!("layer surface requested after {:?}", self.started.elapsed());
+        Ok(())
+    }
+
+    /// Resize the layer surface to the current `requested_size` (used when the
+    /// content kind changes the required panel shape) and commit. The compositor
+    /// answers with a configure that re-enables rendering.
+    fn reconfigure_requested_size(&mut self) -> Result<(), OsdError> {
+        if let Some(layer) = &self.layer {
+            layer.set_size(
+                self.requested_size.0.max(1) as u32,
+                self.requested_size.1.max(1) as u32,
+            );
+        }
+        self.commit();
         Ok(())
     }
 
@@ -414,9 +434,21 @@ impl Osd {
     fn update(&mut self, content: Content, now: Instant) -> Result<(), OsdError> {
         let changed = content != self.content;
         if changed {
+            let new_size = Self::size_for(&self.config, &content);
+            let resized = new_size != self.requested_size;
             self.content = content;
             self.content_revision = self.content_revision.wrapping_add(1);
             self.frame = None;
+            if resized {
+                // The new content needs a different surface shape (keyboard
+                // strip <-> level square). Reconfigure before repainting.
+                self.requested_size = new_size;
+                self.surface_size = new_size;
+                self.configured = false;
+                if self.layer.is_some() {
+                    self.reconfigure_requested_size()?;
+                }
+            }
         }
         self.expiry = Some(now + Duration::from_millis(self.config.timer.duration_ms.max(1)));
 
@@ -1049,5 +1081,27 @@ mod tests {
         assert!(anchors.contains(zwlr_layer_surface_v1::Anchor::Left));
         assert!(anchors.contains(zwlr_layer_surface_v1::Anchor::Bottom));
         assert!(!anchors.contains(zwlr_layer_surface_v1::Anchor::Top));
+    }
+
+    #[test]
+    fn size_for_matches_content_kind() {
+        let config = default_config();
+        // Keyboard uses the strip geometry.
+        let kb = Content::Keyboard(crate::content::KeyboardContent::new("BR", "Brasil").unwrap());
+        assert_eq!(
+            Osd::size_for(&config, &kb),
+            (config.geometry.width, config.geometry.height)
+        );
+        // Level uses the square level geometry (the bug: it was 300x90).
+        let lv = Content::level(crate::level::LevelKind::Brightness, 40);
+        assert_eq!(
+            Osd::size_for(&config, &lv),
+            (config.level.width, config.level.height)
+        );
+        assert_ne!(
+            Osd::size_for(&config, &kb),
+            Osd::size_for(&config, &lv),
+            "keyboard and level must request different surface sizes"
+        );
     }
 }
