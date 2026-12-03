@@ -9,12 +9,13 @@ use std::borrow::Cow;
 use std::f64::consts::PI;
 
 use cairo::{Context, Format, ImageSurface};
+use log::warn;
 use pango::{Alignment, EllipsizeMode, FontDescription, Layout as PangoLayout, Weight};
 use thiserror::Error;
 
 use crate::config::{Color, Config, LevelConfig};
 use crate::content::{Content, KeyboardContent, RenderableContent};
-use crate::icon::{self, IconSource};
+use crate::icons::{self, IconSource};
 use crate::level::{LevelContent, LevelKind};
 
 const MAX_DEVICE_PIXELS: i64 = 32 * 1024 * 1024;
@@ -432,7 +433,7 @@ pub struct Renderer {
 
 impl Renderer {
     pub fn new(config: Config) -> Self {
-        let icon = config.icon.path.as_deref().and_then(icon::load);
+        let icon = config.icon.path.as_deref().and_then(icons::load);
         Self {
             config,
             icon,
@@ -554,7 +555,7 @@ impl Renderer {
             }
             None => {
                 if self.icon.is_some() && !self.icon_failed {
-                    eprintln!("osd: warning: could not rasterize custom icon; using built-in icon");
+                    warn!("could not rasterize custom icon; using built-in icon");
                     self.icon_failed = true;
                     self.icon = None;
                 }

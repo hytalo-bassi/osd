@@ -128,7 +128,11 @@ The acronym and full name are trimmed, must be non-empty, must not contain
 control characters, and are length-limited. Long names are ellipsized at the
 end rather than overflowing the panel.
 
-Set `OSD_DEBUG=1` to print lifecycle and timing diagnostics to stderr.
+Logging goes to stderr through the [`log`](https://docs.rs/log) facade. Debug
+builds default to `debug`; release builds default to `info`. Set `RUST_LOG` to
+override the level (`error`, `warn`, `info`, `debug`, `trace`, or `off`), for
+example `RUST_LOG=debug` to print lifecycle and timing diagnostics from a
+release build.
 
 ## Configuration
 
@@ -243,7 +247,7 @@ the two arguments and a Wayland session.
   peer credentials.
 - `src/renderer.rs`: layout calculation, Cairo panel/icon/text rendering, and
   cheap alpha compositing into shared memory.
-- `src/icon.rs`: PNG loading through Cairo, SVG parsing/rasterization through
+- `src/icons/`: PNG loading through Cairo, SVG parsing/rasterization through
   `resvg`, aspect-preserving scaling.
 - `src/osd.rs`: layer-shell surface, output/scale selection, shm buffer pool,
   timerfd/poll event loop, fade/slide state machine.

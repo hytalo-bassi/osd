@@ -15,6 +15,7 @@ pangocairo = "0.21"
 pango = "0.21"
 glib = "0.21"
 libc = "0.2"
+log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_yaml_ng = "0.10"
 thiserror = "2"

@@ -511,6 +511,7 @@ dependencies = [
  "cairo-rs",
  "glib",
  "libc",
+ "log",
  "pango",
  "pangocairo",
  "resvg",

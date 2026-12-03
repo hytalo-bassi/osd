@@ -121,6 +121,8 @@ fn base_command(env: &LiveEnv, config: &Path) -> Command {
         .env("XDG_RUNTIME_DIR", &env.runtime)
         .env("WAYLAND_DISPLAY", &env.display)
         .env("HOME", &env.home)
+        // Keep the piped stderr quiet: debug builds log at `debug` by default.
+        .env("RUST_LOG", "error")
         .env_remove("WAYLAND_SOCKET")
         // Keep the OSD hermetic: never read the user's real `config.ui`.
         .env_remove("DBUS_SESSION_BUS_ADDRESS")

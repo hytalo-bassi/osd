@@ -20,10 +20,10 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use log::{info, warn};
 use thiserror::Error;
 
 use crate::content::Content;
-use crate::debug_log;
 use crate::keyboard_layout::{Content as KeyboardContent, MAX_ACRONYM_CHARS, MAX_FULL_NAME_CHARS};
 use crate::level::{LevelContent, LevelError, LevelKind};
 
@@ -310,24 +310,24 @@ impl Server {
             match self.listener.accept() {
                 Ok((mut stream, _addr)) => {
                     if !peer_is_current_user(&stream) {
-                        debug_log!("rejected IPC connection from another user");
+                        warn!("rejected IPC connection from another user");
                         continue;
                     }
                     match read_message(&mut stream) {
                         Ok(content) => {
                             let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
                             if stream.write_all(&[ACK_OK]).is_err() {
-                                debug_log!("failed to acknowledge IPC update");
+                                warn!("failed to acknowledge IPC update");
                             }
                             updates.push(content);
                         }
-                        Err(err) => debug_log!("rejected malformed IPC update: {err}"),
+                        Err(err) => warn!("rejected malformed IPC update: {err}"),
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) => {
-                    debug_log!("IPC accept failed: {err}");
+                    warn!("IPC accept failed: {err}");
                     break;
                 }
             }
@@ -361,7 +361,7 @@ pub fn deliver(content: &Content, paths: &SocketPaths) -> Result<Delivery, IpcEr
         Ok(()) => return Ok(Delivery::Sent),
         Err(SendError::NotRunning) => {}
         Err(SendError::Failed(err)) => {
-            debug_log!("running OSD did not acknowledge update: {err}");
+            warn!("running OSD did not acknowledge update: {err}");
             std::thread::sleep(Duration::from_millis(20));
             match try_send(&paths.socket, &message) {
                 Ok(()) => return Ok(Delivery::Sent),
@@ -385,7 +385,7 @@ pub fn deliver(content: &Content, paths: &SocketPaths) -> Result<Delivery, IpcEr
     let listener = UnixListener::bind(&paths.socket)?;
     fs::set_permissions(&paths.socket, fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
-    debug_log!("became OSD server at {}", paths.socket.display());
+    info!("became OSD server at {}", paths.socket.display());
     Ok(Delivery::Server(Server {
         listener,
         paths: paths.clone(),

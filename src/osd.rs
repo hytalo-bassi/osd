@@ -18,11 +18,12 @@ use wayland_client::protocol::{
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
+use log::{debug, info, warn};
+
 use crate::animation::{Animation, FRAME_INTERVAL};
 use crate::config::{AnimationKind, Config, Horizontal, Monitor, Vertical};
-use crate::debug_log;
-use crate::ipc::Server;
 use crate::content::Content;
+use crate::ipc::Server;
 use crate::renderer::{self, RenderError, Renderer};
 use crate::wayland::{self as wl, BufferMapping};
 
@@ -190,7 +191,7 @@ impl Osd {
     fn select_output(&mut self) -> Result<(), OsdError> {
         match &self.config.position.monitor {
             Monitor::Focused => {
-                debug_log!("using focused monitor");
+                debug!("using focused monitor");
             }
             Monitor::Named(name) => {
                 let found = self
@@ -202,12 +203,10 @@ impl Osd {
                         self.chosen_output_index = Some(index);
                         self.chosen_output = Some(self.outputs[index].proxy.clone());
                         self.scale = self.outputs[index].scale.max(1);
-                        debug_log!("using monitor `{}` (scale {})", name, self.scale);
+                        debug!("using monitor `{}` (scale {})", name, self.scale);
                     }
                     None => {
-                        eprintln!(
-                            "osd: warning: monitor `{name}` not found; using the focused output"
-                        );
+                        warn!("monitor `{name}` not found; using the focused output");
                     }
                 }
             }
@@ -246,7 +245,7 @@ impl Osd {
         self.surface = Some(surface);
         self.layer = Some(layer);
         self.commit();
-        debug_log!("layer surface requested after {:?}", self.started.elapsed());
+        debug!("layer surface requested after {:?}", self.started.elapsed());
         Ok(())
     }
 
@@ -393,13 +392,9 @@ impl Osd {
                 self.commit();
             }
         }
-        debug_log!(
+        info!(
             "showing OSD {:?} at {}x{} scale {} ({:?})",
-            self.phase,
-            self.surface_size.0,
-            self.surface_size.1,
-            self.scale,
-            kind
+            self.phase, self.surface_size.0, self.surface_size.1, self.scale, kind
         );
         Ok(())
     }
@@ -558,7 +553,7 @@ impl Osd {
                 surface.set_buffer_scale(scale);
             }
         }
-        debug_log!("buffer scale changed to {scale}");
+        debug!("buffer scale changed to {scale}");
         if self.phase == Phase::Visible {
             self.render_content(now)?;
         }
@@ -658,7 +653,7 @@ impl Osd {
         };
         renderer::composite(&frame.surface, mapping.data_mut(), stride, f64::from(alpha))?;
         if self.last_content_render.is_none() {
-            debug_log!("first frame submitted after {:?}", self.started.elapsed());
+            debug!("first frame submitted after {:?}", self.started.elapsed());
         }
 
         if surface.version() >= 3 {
@@ -759,10 +754,10 @@ impl Osd {
             self.surface_size = (new_width, new_height);
             self.frame = None;
             self.repaint_needed = self.phase == Phase::Visible;
-            debug_log!("configured layer surface at {new_width}x{new_height}");
+            debug!("configured layer surface at {new_width}x{new_height}");
         }
         self.configured = true;
-        debug_log!("configured after {:?}", self.started.elapsed());
+        debug!("configured after {:?}", self.started.elapsed());
     }
 
     fn handle_surface_event(&mut self, event: wl_surface::Event) {
@@ -871,7 +866,7 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for Osd {
                 height,
             } => state.handle_configure(serial, width, height),
             zwlr_layer_surface_v1::Event::Closed => {
-                debug_log!("compositor closed the layer surface");
+                info!("compositor closed the layer surface");
                 state.exit = true;
             }
             _ => {}
@@ -909,8 +904,9 @@ impl Dispatch<wl_buffer::WlBuffer, u64> for Osd {
 /// Connect, create the overlay, and run until the notification has expired.
 pub fn run(content: Content, config: Config, server: Server) -> Result<(), OsdError> {
     let started = Instant::now();
+    debug!("connecting to Wayland");
     let conn = Connection::connect_to_env().map_err(|err| OsdError::Connect(err.to_string()))?;
-    debug_log!("connected to Wayland after {:?}", started.elapsed());
+    info!("connected to Wayland after {:?}", started.elapsed());
     let (globals, mut queue) = wayland_client::globals::registry_queue_init::<Osd>(&conn)
         .map_err(|err| OsdError::Wayland(err.to_string()))?;
     let qh = queue.handle();
@@ -1047,7 +1043,7 @@ fn event_loop(
             if let Some(content) = updates.into_iter().last() {
                 let now = Instant::now();
                 osd.update(content, now)?;
-                debug_log!("received IPC update");
+                info!("received IPC update");
             }
         }
         if fds[2].revents & libc::POLLIN != 0 {

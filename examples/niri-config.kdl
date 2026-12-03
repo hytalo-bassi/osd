@@ -12,3 +12,18 @@ Mod+Space {
 //     switch-layout "next"
 //     spawn "osd" "keyboard-layout" "BR" "Português (Brasil)"
 // }
+
+// Volume / brightness OSDs. The helper scripts read the live value and pass a
+// 0-100 percentage to `osd volume` / `osd brightness`.
+XF86AudioRaiseVolume {
+    spawn-sh "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+; ~/.local/bin/niri-volume-osd"
+}
+XF86AudioLowerVolume {
+    spawn-sh "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-; ~/.local/bin/niri-volume-osd"
+}
+XF86MonBrightnessUp {
+    spawn-sh "brightnessctl set +5%; ~/.local/bin/niri-brightness-osd"
+}
+XF86MonBrightnessDown {
+    spawn-sh "brightnessctl set 5%-; ~/.local/bin/niri-brightness-osd"
+}

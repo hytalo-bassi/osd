@@ -8,11 +8,11 @@ mod animation;
 mod cli;
 mod config;
 mod content;
-mod debug;
-mod icon;
+mod icons;
 mod ipc;
 mod keyboard_layout;
 mod level;
+mod logging;
 mod osd;
 mod renderer;
 mod sessiond;
@@ -21,11 +21,15 @@ mod wayland;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use log::{error, info, warn};
+
 use cli::{Command, USAGE};
 use content::Content;
 use ipc::Delivery;
 
 fn main() -> ExitCode {
+    logging::init();
+
     let args: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
@@ -34,7 +38,7 @@ fn main() -> ExitCode {
     let parsed = match cli::parse(args) {
         Ok(parsed) => parsed,
         Err(err) => {
-            eprintln!("osd: {err}");
+            error!("{err}");
             eprintln!();
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -52,7 +56,7 @@ fn main() -> ExitCode {
         }
         Command::KeyboardLayout(content) => {
             if let Err(err) = run(Content::Keyboard(content), parsed.config) {
-                eprintln!("osd: {err}");
+                error!("{err}");
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS
@@ -60,7 +64,7 @@ fn main() -> ExitCode {
         }
         Command::Level(content) => {
             if let Err(err) = run(Content::Level(content), parsed.config) {
-                eprintln!("osd: {err}");
+                error!("{err}");
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS
@@ -79,7 +83,7 @@ fn run(
     let paths = ipc::SocketPaths::from_env()?;
     match ipc::deliver(&content, &paths)? {
         Delivery::Sent => {
-            debug_log!("delivered update to the running OSD");
+            info!("delivered update to the running OSD");
             Ok(())
         }
         Delivery::Server(server) => {
@@ -88,8 +92,8 @@ fn run(
             let ui = match sessiond::fetch() {
                 Ok(tokens) => tokens,
                 Err(error) => {
-                    eprintln!(
-                        "osd: warning: session-wide UI tokens unavailable ({error}); \
+                    warn!(
+                        "session-wide UI tokens unavailable ({error}); \
                          using the configuration file and defaults"
                     );
                     sessiond::UiTokens::default()
@@ -97,9 +101,9 @@ fn run(
             };
             let (config, warnings) = config::load_with_ui(&config_path, &home, &ui);
             for warning in warnings {
-                eprintln!("osd: warning: {warning}");
+                warn!("{warning}");
             }
-            debug_log!("loaded configuration from {}", config_path.display());
+            info!("loaded configuration from {}", config_path.display());
             osd::run(content, config, server)?;
             Ok(())
         }

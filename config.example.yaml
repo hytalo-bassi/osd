@@ -52,3 +52,30 @@ animation:
 
 timer:
   duration_ms: 1200
+
+# Volume / brightness OSDs (`osd volume 73`, `osd brightness 40`).
+# These share one vertical layout: a big stateful icon on top, a thin slider
+# below it, and the real percentage centered underneath. The slider `fill`
+# inherits the session-wide `config.ui.accent` exactly like `colors.primary`
+# above, so an unchanged value follows the global accent.
+level:
+  width: 220
+  height: 220
+  padding: 20
+  radius: 28
+  icon_container_size: 120
+  icon_size: 84
+  slider:
+    width: 150
+    height: 6
+    radius: 3
+    gap: 16             # gap between icon and slider
+    track: "#313543"    # empty portion; default = border colour
+    fill: "#89B4FA"     # filled portion; default = config.ui.accent / primary
+  text:
+    size: 16
+    weight: 600
+    gap: 10             # gap between slider and percent text
+  brightness:
+    warm: "#FFD479"     # sun tint the icon lerps toward at 100%
+  volume_show_mute_mark: true   # draw a small × at 0%
