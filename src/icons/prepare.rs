@@ -23,11 +23,11 @@
 //! Re-serializing the SVG and reparsing it through `usvg` on every update would
 //! violate DIP §7.4.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use regex::Regex;
 use resvg::usvg;
@@ -37,14 +37,36 @@ use super::protocol::{
     Binding, BindingTarget, IconDefinition, IconId, IconType, Origin, ParameterDefinition,
     ParameterName, ParameterValue, ParameterValues, DIP_NAMESPACE,
 };
+use super::validate::{
+    is_valid_parameter_name, validate_icon_definition, validate_manifest_asset_path,
+    validate_parameter_value,
+};
 
 const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
 const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
 
 const ALLOWED_ELEMENTS: &[&str] = &[
-    "svg", "g", "defs", "symbol", "use", "path", "rect", "circle", "ellipse", "line",
-    "polyline", "polygon", "linearGradient", "radialGradient", "stop", "clipPath", "mask",
-    "text", "tspan", "title", "desc",
+    "svg",
+    "g",
+    "defs",
+    "symbol",
+    "use",
+    "path",
+    "rect",
+    "circle",
+    "ellipse",
+    "line",
+    "polyline",
+    "polygon",
+    "linearGradient",
+    "radialGradient",
+    "stop",
+    "clipPath",
+    "mask",
+    "text",
+    "tspan",
+    "title",
+    "desc",
 ];
 
 const ALLOWED_DIP_ATTRIBUTES: &[&str] = &[
@@ -96,16 +118,6 @@ pub struct ElementPath {
 }
 
 impl ElementPath {
-    fn root() -> Self {
-        Self { indices: Vec::new() }
-    }
-
-    fn child(&self, index: usize) -> Self {
-        let mut indices = self.indices.clone();
-        indices.push(index);
-        Self { indices }
-    }
-
     /// Returns the element-child indices from the SVG root to this element.
     pub fn indices(&self) -> &[usize] {
         &self.indices
@@ -215,10 +227,7 @@ impl PreparedDipIcon {
     /// The returned binding indices tell the renderer which bindings need to
     /// be reevaluated. This method updates protocol state; it does not mutate
     /// the immutable `usvg::Tree` or rasterize pixels.
-    pub fn set_values(
-        &mut self,
-        patch: &ParameterValues,
-    ) -> Result<ParameterUpdate, PrepareError> {
+    pub fn set_values(&mut self, patch: &ParameterValues) -> Result<ParameterUpdate, PrepareError> {
         let mut candidate = self.values.clone();
 
         for (name, value) in patch {
@@ -230,30 +239,33 @@ impl PreparedDipIcon {
             })?;
 
             validate_parameter_value(
+                &self.icon_id,
                 name,
                 definition,
                 value,
                 self.string_patterns.get(name),
-            )?;
+            )
+            .map_err(PrepareError::new)?;
 
             candidate.insert(name.clone(), value.clone());
         }
 
         // DIP §7.2: validate the merged complete state, not the patch alone.
+        // `candidate` starts as a clone of the complete state and patches may
+        // only replace declared keys, so every declared parameter is present.
         for (name, definition) in &self.definitions {
-            let value = candidate.get(name).ok_or_else(|| {
-                PrepareError::new(format!(
-                    "icon '{}' has no current value for declared parameter '{}'",
-                    self.icon_id, name
-                ))
-            })?;
+            let value = candidate
+                .get(name)
+                .expect("complete parameter state contains every declared parameter");
 
             validate_parameter_value(
+                &self.icon_id,
                 name,
                 definition,
                 value,
                 self.string_patterns.get(name),
-            )?;
+            )
+            .map_err(PrepareError::new)?;
         }
 
         let changed_parameters: Vec<_> = self
@@ -310,7 +322,7 @@ impl PreparedDipIcon {
 /// `collection_dir` is the directory containing `manifest.json`. The asset
 /// path comes from `definition.file`; it is never derived from `icon_id`.
 /// Path traversal and symlinks escaping the collection are rejected before
-/// [`super::super::load::read_icon_data`] is called.
+/// [`super::load::read_icon_data`] is called.
 pub fn prepare_dip_icon(
     collection_dir: &Path,
     icon_id: &str,
@@ -318,7 +330,7 @@ pub fn prepare_dip_icon(
 ) -> Result<PreparedDipIcon, PrepareError> {
     let asset_path = resolve_collection_asset(collection_dir, &definition.file)?;
 
-    let data = super::super::load::read_icon_data(&asset_path).ok_or_else(|| {
+    let data = super::load::read_icon_data(&asset_path).ok_or_else(|| {
         PrepareError::new(format!(
             "could not read DIP asset '{}' for icon '{}'",
             asset_path.display(),
@@ -361,30 +373,15 @@ pub fn prepare_dip_svg(
         ))
     })?;
 
-    validate_icon_definition(path, definition)?;
-    let string_patterns = compile_parameter_patterns(path, &definition.parameters)?;
-    let (_view_box, bindings) = validate_and_collect_bindings(
-        path,
-        &document,
-        definition,
-    )?;
+    let string_patterns = validate_icon_definition(icon_id, definition)
+        .map_err(|reason| invalid_svg(path, reason))?;
+    let (_view_box, bindings) = validate_and_collect_bindings(path, &document, definition)?;
 
     let values = definition.default_parameters();
 
-    // Validate defaults exactly as runtime values. Also validates scale
-    // bindings against their effective mapped default values.
-    for (name, parameter_definition) in &definition.parameters {
-        let value = values.get(name).ok_or_else(|| {
-            invalid_svg(path, format!("missing default for parameter '{name}'"))
-        })?;
-        validate_parameter_value(
-            name,
-            parameter_definition,
-            value,
-            string_patterns.get(name),
-        )?;
-    }
-
+    // `validate_icon_definition` already validated every default against its
+    // definition. Here we only need to validate binding-specific constraints
+    // such as effective target ranges.
     for prepared in &bindings {
         let parameter_definition = definition
             .parameters
@@ -416,13 +413,16 @@ pub fn prepare_dip_svg(
         ..Default::default()
     };
 
-    let base_tree = usvg::Tree::from_xmltree(&document, &options).map_err(|error| {
-        PrepareError::new(format!(
-            "cannot build usvg tree for DIP icon '{}' from '{}': {error}",
-            icon_id,
-            path.display()
-        ))
-    })?;
+    let base_tree = match usvg::Tree::from_xmltree(&document, &options) {
+        Ok(tree) => tree,
+        Err(error) => {
+            return Err(PrepareError::new(format!(
+                "cannot build usvg tree for DIP icon '{}' from '{}': {error}",
+                icon_id,
+                path.display()
+            )));
+        }
+    };
 
     // The explicit viewBox validation above is the DIP contract. `usvg` also
     // validates its own resolved dimensions while building the tree.
@@ -443,7 +443,7 @@ fn resolve_collection_asset(
     collection_dir: &Path,
     manifest_file: &str,
 ) -> Result<PathBuf, PrepareError> {
-    validate_manifest_asset_path(manifest_file)?;
+    validate_manifest_asset_path(manifest_file).map_err(PrepareError::new)?;
 
     let collection_root = fs::canonicalize(collection_dir).map_err(|error| {
         PrepareError::new(format!(
@@ -468,72 +468,9 @@ fn resolve_collection_asset(
         )));
     }
 
-    if canonical_asset.extension().and_then(|extension| extension.to_str()) != Some("svg") {
-        return Err(PrepareError::new(format!(
-            "DIP asset '{}' must have a lowercase .svg extension",
-            manifest_file
-        )));
-    }
-
+    // `validate_manifest_asset_path` already guarantees a lowercase `.svg`
+    // suffix, so no second extension check is needed here.
     Ok(canonical_asset)
-}
-
-fn validate_manifest_asset_path(file: &str) -> Result<(), PrepareError> {
-    if file.is_empty()
-        || file.starts_with('/')
-        || file.contains('\\')
-        || file.contains(':')
-        || file.contains('\0')
-    {
-        return Err(PrepareError::new(format!(
-            "invalid DIP asset path '{file}': expected a relative collection path"
-        )));
-    }
-
-    for component in file.split('/') {
-        if component.is_empty() || component == "." || component == ".." {
-            return Err(PrepareError::new(format!(
-                "invalid DIP asset path '{file}': empty, '.' and '..' components are forbidden"
-            )));
-        }
-    }
-
-    let path = Path::new(file);
-    if path.is_absolute()
-        || path
-            .components()
-            .any(|component| !matches!(component, Component::Normal(_)))
-        || path.extension().and_then(|extension| extension.to_str()) != Some("svg")
-    {
-        return Err(PrepareError::new(format!(
-            "invalid DIP asset path '{file}': expected a safe relative path ending in .svg"
-        )));
-    }
-
-    Ok(())
-}
-
-fn validate_icon_definition(
-    path: &Path,
-    definition: &IconDefinition,
-) -> Result<(), PrepareError> {
-    match definition.icon_type {
-        IconType::Static if !definition.parameters.is_empty() => {
-            return Err(invalid_svg(
-                path,
-                "static icons MUST declare an empty parameters object",
-            ));
-        }
-        IconType::Dynamic if definition.parameters.is_empty() => {
-            return Err(invalid_svg(
-                path,
-                "dynamic icons MUST declare at least one parameter",
-            ));
-        }
-        _ => {}
-    }
-
-    Ok(())
 }
 
 fn validate_and_collect_bindings(
@@ -590,7 +527,7 @@ fn validate_and_collect_bindings(
         for attribute in node.attributes() {
             if attribute.namespace() == Some(DIP_NAMESPACE) {
                 has_any_dip_attributes = true;
-                let name = attribute.name().name();
+                let name = attribute.name();
                 if !ALLOWED_DIP_ATTRIBUTES.contains(&name) {
                     return Err(invalid_svg(
                         path,
@@ -638,18 +575,14 @@ fn validate_and_collect_bindings(
     Ok((view_box, bindings))
 }
 
-fn parse_view_box(
-    path: &Path,
-    value: Option<&str>,
-) -> Result<(f64, f64, f64, f64), PrepareError> {
+fn parse_view_box(path: &Path, value: Option<&str>) -> Result<(f64, f64, f64, f64), PrepareError> {
     let value = value.ok_or_else(|| invalid_svg(path, "SVG root MUST declare a viewBox"))?;
     let numbers: Vec<_> = value
         .split(|character: char| character.is_ascii_whitespace() || character == ',')
         .filter(|part| !part.is_empty())
         .map(|part| {
-            part.parse::<f64>().map_err(|_| {
-                invalid_svg(path, format!("viewBox contains invalid number '{part}'"))
-            })
+            part.parse::<f64>()
+                .map_err(|_| invalid_svg(path, format!("viewBox contains invalid number '{part}'")))
         })
         .collect::<Result<_, _>>()?;
 
@@ -671,23 +604,10 @@ fn parse_view_box(
 }
 
 fn validate_element_security(path: &Path, node: Node<'_, '_>) -> Result<(), PrepareError> {
-    let element_name = node.tag_name().name();
-
-    // DIP 1.0 forbids active content and SVG-native animation. These are also
-    // excluded by the required element allowlist, but keep explicit checks so
-    // the security reason is clear in diagnostics.
-    if matches!(
-        element_name,
-        "script" | "foreignObject" | "animate" | "animateTransform" | "set"
-    ) {
-        return Err(invalid_svg(
-            path,
-            format!("forbidden SVG element <{element_name}>"),
-        ));
-    }
-
+    // Active content and SVG-native animation are excluded by the required
+    // element allowlist before this function runs.
     for attribute in node.attributes() {
-        let attribute_name = attribute.name().name();
+        let attribute_name = attribute.name();
         let normalized_name = attribute_name.to_ascii_lowercase();
         let value = attribute.value();
 
@@ -851,6 +771,12 @@ fn collect_bindings(
                         ),
                     ));
                 }
+                if min > max {
+                    return Err(invalid_svg(
+                        path,
+                        "dip:output-min MUST be less than or equal to dip:output-max",
+                    ));
+                }
                 Some((min, max))
             }
             (None, None) => None,
@@ -961,10 +887,16 @@ fn parse_origin(path: &Path, value: &str) -> Result<Origin, PrepareError> {
     }
 
     let x = parts[0].parse::<f64>().map_err(|_| {
-        invalid_svg(path, format!("invalid x coordinate in dip:origin '{value}'"))
+        invalid_svg(
+            path,
+            format!("invalid x coordinate in dip:origin '{value}'"),
+        )
     })?;
     let y = parts[1].parse::<f64>().map_err(|_| {
-        invalid_svg(path, format!("invalid y coordinate in dip:origin '{value}'"))
+        invalid_svg(
+            path,
+            format!("invalid y coordinate in dip:origin '{value}'"),
+        )
     })?;
 
     if !x.is_finite() || !y.is_finite() {
@@ -989,9 +921,7 @@ fn validate_visibility_equals(
     if !valid {
         return Err(invalid_svg(
             path,
-            format!(
-                "dip:equals='{equals}' is invalid for visibility parameter '{parameter}'"
-            ),
+            format!("dip:equals='{equals}' is invalid for visibility parameter '{parameter}'"),
         ));
     }
 
@@ -1055,191 +985,33 @@ fn target_name(target: BindingTarget) -> &'static str {
     }
 }
 
-fn compile_parameter_patterns(
-    path: &Path,
-    definitions: &BTreeMap<ParameterName, ParameterDefinition>,
-) -> Result<BTreeMap<ParameterName, Regex>, PrepareError> {
-    let mut compiled = BTreeMap::new();
-
-    for (name, definition) in definitions {
-        if !is_valid_parameter_name(name) {
-            return Err(invalid_svg(
-                path,
-                format!("invalid parameter name '{name}'"),
-            ));
-        }
-
-        match definition {
-            ParameterDefinition::Number {
-                min, max, default, ..
-            } => {
-                if !min.is_finite() || !max.is_finite() || !default.is_finite() || min >= max {
-                    return Err(invalid_svg(
-                        path,
-                        format!("numeric parameter '{name}' has invalid finite range/default"),
-                    ));
-                }
-            }
-            ParameterDefinition::String {
-                max_length,
-                min_length,
-                pattern,
-                ..
-            } => {
-                let min_length = (*min_length).unwrap_or(0);
-                if min_length > *max_length {
-                    return Err(invalid_svg(
-                        path,
-                        format!("string parameter '{name}' has min_length greater than max_length"),
-                    ));
-                }
-
-                if let Some(pattern) = pattern {
-                    if !pattern.starts_with('^') || !pattern.ends_with('$') {
-                        return Err(invalid_svg(
-                            path,
-                            format!("pattern for string parameter '{name}' MUST be anchored"),
-                        ));
-                    }
-
-                    let regex = Regex::new(pattern).map_err(|error| {
-                        invalid_svg(
-                            path,
-                            format!("invalid pattern for string parameter '{name}': {error}"),
-                        )
-                    })?;
-                    compiled.insert(name.clone(), regex);
-                }
-            }
-            ParameterDefinition::Enum { values, default, .. } => {
-                if values.is_empty() {
-                    return Err(invalid_svg(
-                        path,
-                        format!("enum parameter '{name}' MUST declare at least one value"),
-                    ));
-                }
-
-                let unique: HashSet<_> = values.iter().collect();
-                if unique.len() != values.len() {
-                    return Err(invalid_svg(
-                        path,
-                        format!("enum parameter '{name}' contains duplicate values"),
-                    ));
-                }
-
-                if !values.iter().any(|value| value == default) {
-                    return Err(invalid_svg(
-                        path,
-                        format!("default for enum parameter '{name}' is not in values"),
-                    ));
-                }
-            }
-            ParameterDefinition::Boolean { .. } | ParameterDefinition::Color { .. } => {}
-        }
-
-        let default = definition.default_value();
-        validate_parameter_value(name, definition, &default, compiled.get(name)).map_err(
-            |error| invalid_svg(path, error.message()),
-        )?;
-    }
-
-    Ok(compiled)
-}
-
-fn validate_parameter_value(
-    name: &str,
-    definition: &ParameterDefinition,
-    value: &ParameterValue,
-    pattern: Option<&Regex>,
-) -> Result<(), PrepareError> {
-    let invalid = |reason: &str| {
-        PrepareError::new(format!("invalid value for parameter '{name}': {reason}"))
-    };
-
-    match (definition, value) {
-        (
-            ParameterDefinition::Number { min, max, .. },
-            ParameterValue::Number(value),
-        ) => {
-            if !value.is_finite() {
-                return Err(invalid("number MUST be finite"));
-            }
-            if value < min || value > max {
-                return Err(invalid(&format!("number MUST be within {min}..={max}")));
-            }
-        }
-        (ParameterDefinition::Boolean { .. }, ParameterValue::Boolean(_)) => {}
-        (
-            ParameterDefinition::String {
-                max_length,
-                min_length,
-                max_bytes,
-                ..
-            },
-            ParameterValue::String(value),
-        ) => {
-            let scalar_count = value.chars().count();
-            let min_length = (*min_length).unwrap_or(0);
-
-            if scalar_count < min_length || scalar_count > *max_length {
-                return Err(invalid(&format!(
-                    "string MUST contain {min_length}..={max_length} Unicode scalar values"
-                )));
-            }
-
-            if let Some(max_bytes) = max_bytes {
-                if value.len() > *max_bytes {
-                    return Err(invalid(&format!(
-                        "UTF-8 representation MUST NOT exceed {max_bytes} bytes"
-                    )));
-                }
-            }
-
-            if let Some(pattern) = pattern {
-                if !pattern.is_match(value) {
-                    return Err(invalid("string does not match its declared pattern"));
-                }
-            }
-        }
-        (ParameterDefinition::Color { .. }, ParameterValue::String(value)) => {
-            if !is_valid_color(value) {
-                return Err(invalid("color MUST use #RRGGBB or #RRGGBBAA"));
-            }
-        }
-        (ParameterDefinition::Enum { values, .. }, ParameterValue::String(value)) => {
-            if !values.iter().any(|allowed| allowed == value) {
-                return Err(invalid("string is not one of the declared enum values"));
-            }
-        }
-        _ => {
-            return Err(invalid("value type does not match the parameter definition"));
-        }
-    }
-
-    Ok(())
-}
-
 fn validate_binding_value(
     binding: &Binding,
     definition: &ParameterDefinition,
     value: &ParameterValue,
 ) -> Result<(), PrepareError> {
-    if binding.target != BindingTarget::Scale {
+    if !binding.target.supports_numeric_mapping() {
         return Ok(());
     }
 
     let (min, max) = match definition {
         ParameterDefinition::Number { min, max, .. } => (*min, *max),
         _ => {
-            return Err(PrepareError::new(
-                "scale binding unexpectedly references a non-numeric parameter",
-            ));
+            return Err(PrepareError::new(format!(
+                "binding target '{}' unexpectedly references a non-numeric parameter",
+                target_name(binding.target)
+            )));
         }
     };
 
     let input = match value {
         ParameterValue::Number(value) => *value,
-        _ => return Err(PrepareError::new("scale binding requires a numeric value")),
+        _ => {
+            return Err(PrepareError::new(format!(
+                "binding target '{}' requires a numeric value",
+                target_name(binding.target)
+            )));
+        }
     };
 
     let effective = match (binding.output_min, binding.output_max) {
@@ -1255,44 +1027,73 @@ fn validate_binding_value(
         }
     };
 
-    if !effective.is_finite() || effective <= 0.0 {
-        return Err(PrepareError::new(
-            "effective scale value MUST be finite and greater than zero",
-        ));
+    if !effective.is_finite() {
+        return Err(PrepareError::new(format!(
+            "effective value for target '{}' MUST be finite",
+            target_name(binding.target)
+        )));
+    }
+
+    let valid = match binding.target {
+        BindingTarget::Opacity | BindingTarget::FillOpacity | BindingTarget::StrokeOpacity => {
+            (0.0..=1.0).contains(&effective)
+        }
+        BindingTarget::R
+        | BindingTarget::Rx
+        | BindingTarget::Ry
+        | BindingTarget::Width
+        | BindingTarget::Height
+        | BindingTarget::FontSize
+        | BindingTarget::StrokeWidth => effective >= 0.0,
+        BindingTarget::Scale => effective > 0.0,
+        _ => true,
+    };
+
+    if !valid {
+        return Err(PrepareError::new(format!(
+            "effective value {effective} for target '{}' is outside its permitted range",
+            target_name(binding.target)
+        )));
     }
 
     Ok(())
-}
-
-fn is_valid_parameter_name(name: &str) -> bool {
-    let mut characters = name.chars();
-    matches!(characters.next(), Some('a'..='z'))
-        && characters.all(|character| matches!(character, 'a'..='z' | '0'..='9' | '_'))
-}
-
-fn is_valid_color(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    (bytes.len() == 7 || bytes.len() == 9)
-        && bytes.first() == Some(&b'#')
-        && bytes[1..].iter().all(u8::is_ascii_hexdigit)
 }
 
 fn invalid_svg(path: &Path, reason: impl fmt::Display) -> PrepareError {
     PrepareError::new(format!("invalid DIP SVG '{}': {reason}", path.display()))
 }
 
-
 #[cfg(test)]
 mod tests {
+    use super::super::validate::is_valid_color;
     use super::*;
 
     #[test]
     fn parses_every_dip_binding_target() {
         let targets = [
-            "fill", "stroke", "text", "visibility", "opacity", "fill-opacity",
-            "stroke-opacity", "stroke-width", "stroke-dashoffset", "x", "y", "cx", "cy",
-            "r", "rx", "ry", "width", "height", "font-size", "rotate", "scale",
-            "translate-x", "translate-y",
+            "fill",
+            "stroke",
+            "text",
+            "visibility",
+            "opacity",
+            "fill-opacity",
+            "stroke-opacity",
+            "stroke-width",
+            "stroke-dashoffset",
+            "x",
+            "y",
+            "cx",
+            "cy",
+            "r",
+            "rx",
+            "ry",
+            "width",
+            "height",
+            "font-size",
+            "rotate",
+            "scale",
+            "translate-x",
+            "translate-y",
         ];
 
         for target in targets {
@@ -1319,5 +1120,766 @@ mod tests {
         assert!(validate_manifest_asset_path("devices//battery.svg").is_err());
         assert!(validate_manifest_asset_path("devices/BATTERY.SVG").is_err());
     }
-}
 
+    use super::super::test_util::*;
+
+    fn dynamic_document(body: &str) -> String {
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:dip="urn:dip:1" viewBox="0 0 10 10">{body}</svg>"##
+        )
+    }
+
+    fn plain_document(body: &str) -> String {
+        format!(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">{body}</svg>"##)
+    }
+
+    fn prepare_document(
+        document: &str,
+        definition: &IconDefinition,
+    ) -> Result<PreparedDipIcon, PrepareError> {
+        prepare_dip_svg(
+            document.as_bytes(),
+            Path::new("icon.svg"),
+            "icon",
+            definition,
+        )
+    }
+
+    fn prepare_dynamic(
+        parameters: Vec<(&str, ParameterDefinition)>,
+        body: &str,
+    ) -> Result<PreparedDipIcon, PrepareError> {
+        prepare_document(
+            &dynamic_document(body),
+            &dynamic_definition("icon.svg", parameters),
+        )
+    }
+
+    fn expect_error(result: Result<PreparedDipIcon, PrepareError>, needle: &str) {
+        match result {
+            Ok(_) => panic!("expected an error containing {needle:?}"),
+            Err(error) => assert!(
+                error.message().contains(needle),
+                "expected {needle:?} in error message {:?}",
+                error.message()
+            ),
+        }
+    }
+
+    #[test]
+    fn prepares_a_dynamic_icon_with_a_fill_binding() {
+        let icon = prepare_dynamic(
+            vec![("color", color("#E9E8DF"))],
+            r##"<rect width="10" height="10" dip:bind="color" dip:target="fill"/>"##,
+        )
+        .expect("valid fill binding");
+
+        assert_eq!(icon.bindings().len(), 1);
+        assert_eq!(icon.bindings()[0].binding.parameter, "color");
+        assert_eq!(icon.bindings()[0].binding.target, BindingTarget::Fill);
+        assert_eq!(
+            icon.values().get("color"),
+            Some(&ParameterValue::String("#E9E8DF".to_owned()))
+        );
+    }
+
+    #[test]
+    fn prepares_a_static_icon_without_bindings() {
+        let icon = prepare_document(
+            &plain_document(r##"<rect width="10" height="10"/>"##),
+            &static_definition("icon.svg"),
+        )
+        .expect("valid static icon");
+        assert!(icon.bindings().is_empty());
+        assert!(icon.values().is_empty());
+    }
+
+    #[test]
+    fn prepares_realistic_battery_bindings() {
+        let icon = prepare_dynamic(
+            vec![
+                ("level", number(0.0, 100.0, 0.0)),
+                ("charging", boolean(false)),
+                ("color", color("#E9E8DF")),
+            ],
+            r##"
+                <rect width="10" height="10" dip:bind="level" dip:target="width"/>
+                <g dip:bind="charging" dip:target="visibility" dip:equals="true">
+                    <rect width="2" height="2"/>
+                </g>
+            "##,
+        )
+        .expect("realistic battery bindings");
+        assert_eq!(icon.bindings().len(), 2);
+        assert_eq!(icon.bindings()[1].binding.target, BindingTarget::Visibility);
+        assert_eq!(icon.bindings()[1].binding.equals.as_deref(), Some("true"));
+    }
+
+    #[test]
+    fn prepares_rotate_bindings_with_origin() {
+        let icon = prepare_dynamic(
+            vec![("hour_angle", number(0.0, 360.0, 0.0))],
+            r##"<g dip:bind="hour_angle" dip:target="rotate" dip:origin="5 5"><rect width="2" height="2"/></g>"##,
+        )
+        .expect("valid rotate binding");
+        assert_eq!(
+            icon.bindings()[0].binding.origin,
+            Some(Origin { x: 5.0, y: 5.0 })
+        );
+    }
+
+    #[test]
+    fn element_paths_use_element_child_indices() {
+        let icon = prepare_dynamic(
+            vec![("color", color("#E9E8DF"))],
+            r##"
+                <rect width="1" height="1"/>
+                <g>
+                    <rect width="2" height="2" dip:bind="color" dip:target="fill"/>
+                </g>
+            "##,
+        )
+        .expect("nested binding");
+        assert_eq!(icon.bindings()[0].element.indices(), &[1, 0]);
+    }
+
+    #[test]
+    fn static_icons_reject_dip_attributes() {
+        expect_error(
+            prepare_document(
+                &dynamic_document(
+                    r##"<rect width="10" height="10" dip:bind="color" dip:target="fill"/>"##,
+                ),
+                &static_definition("icon.svg"),
+            ),
+            "static",
+        );
+    }
+
+    #[test]
+    fn dynamic_icons_require_at_least_one_binding() {
+        expect_error(
+            prepare_dynamic(
+                vec![("color", color("#E9E8DF"))],
+                r##"<rect width="10" height="10"/>"##,
+            ),
+            "at least one",
+        );
+    }
+
+    #[test]
+    fn dynamic_icons_require_the_dip_namespace() {
+        let document = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"##;
+        expect_error(
+            prepare_document(
+                document,
+                &dynamic_definition("icon.svg", vec![("color", color("#E9E8DF"))]),
+            ),
+            "DIP namespace",
+        );
+    }
+
+    #[test]
+    fn root_element_must_be_svg_in_the_svg_namespace() {
+        expect_error(
+            prepare_document(
+                r##"<g xmlns="http://www.w3.org/2000/svg"/>"##,
+                &static_definition("icon.svg"),
+            ),
+            "root element",
+        );
+        expect_error(
+            prepare_document(
+                r##"<svg xmlns="urn:other" viewBox="0 0 10 10"/>"##,
+                &static_definition("icon.svg"),
+            ),
+            "root element",
+        );
+    }
+
+    #[test]
+    fn view_box_is_required_and_well_formed() {
+        let definition = static_definition("icon.svg");
+        for document in [
+            r##"<svg xmlns="http://www.w3.org/2000/svg"/>"##,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10"/>"##,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 abc 10"/>"##,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 NaN 10"/>"##,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 0 10"/>"##,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 -1"/>"##,
+        ] {
+            expect_error(prepare_document(document, &definition), "viewBox");
+        }
+    }
+
+    #[test]
+    fn foreign_and_unsupported_elements_are_rejected() {
+        let definition = static_definition("icon.svg");
+        for body in [
+            r##"<foo/>"##,
+            r##"<x:foo xmlns:x="urn:x"/>"##,
+            r##"<svg/>"##,
+            r##"<image/>"##,
+            r##"<script/>"##,
+            r##"<foreignObject/>"##,
+            r##"<animate/>"##,
+            r##"<set/>"##,
+        ] {
+            let document = plain_document(body);
+            assert!(
+                prepare_document(&document, &definition).is_err(),
+                "body should be rejected: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn active_content_and_external_references_are_rejected() {
+        let definition = static_definition("icon.svg");
+        for body in [
+            r##"<rect onload="x"/>"##,
+            r##"<rect xml:base="x"/>"##,
+            r##"<use href="http://example.org/x"/>"##,
+            r##"<use href="#"/>"##,
+            r##"<rect src="x"/>"##,
+            r##"<rect style="@import url(x)"/>"##,
+            r##"<rect fill="javascript:alert(1)"/>"##,
+            r##"<rect style="width: expression(1)"/>"##,
+            r##"<rect fill="url(http://example.org/x)"/>"##,
+            r##"<rect fill="url(#x"/>"##,
+        ] {
+            let document = plain_document(body);
+            assert!(
+                prepare_document(&document, &definition).is_err(),
+                "body should be rejected: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn in_document_fragment_references_are_accepted() {
+        let icon = prepare_document(
+            &plain_document(
+                r##"
+                    <defs>
+                        <path id="p" d="M0 0 L10 10"/>
+                        <linearGradient id="g">
+                            <stop offset="0" stop-color="#ffffff"/>
+                        </linearGradient>
+                    </defs>
+                    <use href="#p"/>
+                    <rect width="10" height="10" fill="url(#g)"/>
+                "##,
+            ),
+            &static_definition("icon.svg"),
+        )
+        .expect("fragment references are allowed");
+        assert!(icon.bindings().is_empty());
+    }
+
+    #[test]
+    fn unknown_dip_attributes_and_incomplete_bindings_are_rejected() {
+        let definition = dynamic_definition("icon.svg", vec![("color", color("#E9E8DF"))]);
+        for body in [
+            r##"<rect dip:foo="1"/>"##,
+            r##"<rect dip:target="fill"/>"##,
+            r##"<rect dip:bind="color"/>"##,
+            r##"<rect dip:bind="Color" dip:target="fill"/>"##,
+            r##"<rect dip:bind="missing" dip:target="fill"/>"##,
+            r##"<rect dip:bind="color" dip:target="blur"/>"##,
+        ] {
+            let document = dynamic_document(body);
+            assert!(
+                prepare_document(&document, &definition).is_err(),
+                "body should be rejected: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn binding_parameter_types_must_match_targets() {
+        let cases = [
+            (
+                vec![("value", color("#E9E8DF"))],
+                r##"<rect dip:bind="value" dip:target="opacity"/>"##,
+            ),
+            (
+                vec![("value", number(0.0, 1.0, 0.0))],
+                r##"<rect dip:bind="value" dip:target="fill"/>"##,
+            ),
+            (
+                vec![("value", string(8, "EN"))],
+                r##"<rect dip:bind="value" dip:target="opacity"/>"##,
+            ),
+            (
+                vec![("value", boolean(false))],
+                r##"<rect dip:bind="value" dip:target="rotate"/>"##,
+            ),
+        ];
+
+        for (parameters, body) in cases {
+            expect_error(prepare_dynamic(parameters, body), "incompatible");
+        }
+    }
+
+    #[test]
+    fn output_mapping_bounds_are_validated() {
+        expect_error(
+            prepare_dynamic(
+                vec![("level", number(0.0, 100.0, 0.0))],
+                r##"<rect dip:bind="level" dip:target="opacity" dip:output-min="0"/>"##,
+            ),
+            "supplied together",
+        );
+
+        expect_error(
+            prepare_dynamic(
+                vec![("color", color("#E9E8DF"))],
+                r##"<rect dip:bind="color" dip:target="fill" dip:output-min="0" dip:output-max="1"/>"##,
+            ),
+            "does not support",
+        );
+
+        expect_error(
+            prepare_dynamic(
+                vec![("level", number(0.0, 100.0, 0.0))],
+                r##"<rect dip:bind="level" dip:target="opacity" dip:output-min="1" dip:output-max="0"/>"##,
+            ),
+            "output-min",
+        );
+
+        expect_error(
+            prepare_dynamic(
+                vec![("level", number(0.0, 100.0, 0.0))],
+                r##"<rect dip:bind="level" dip:target="opacity" dip:output-min="abc" dip:output-max="1"/>"##,
+            ),
+            "output-min",
+        );
+
+        expect_error(
+            prepare_dynamic(
+                vec![("level", number(0.0, 100.0, 0.0))],
+                r##"<rect dip:bind="level" dip:target="opacity" dip:output-min="inf" dip:output-max="1"/>"##,
+            ),
+            "finite",
+        );
+    }
+
+    #[test]
+    fn origin_is_restricted_and_parsed_strictly() {
+        expect_error(
+            prepare_dynamic(
+                vec![("color", color("#E9E8DF"))],
+                r##"<rect dip:bind="color" dip:target="fill" dip:origin="1 2"/>"##,
+            ),
+            "origin",
+        );
+
+        for origin in ["1", "a b", "1 a", "inf 0"] {
+            let body = format!(
+                r##"<g dip:bind="value" dip:target="rotate" dip:origin="{origin}"><rect width="2" height="2"/></g>"##
+            );
+            expect_error(
+                prepare_dynamic(vec![("value", number(0.0, 360.0, 0.0))], &body),
+                "origin",
+            );
+        }
+    }
+
+    #[test]
+    fn visibility_equals_is_required_and_must_match_the_parameter() {
+        expect_error(
+            prepare_dynamic(
+                vec![("muted", boolean(false))],
+                r##"<g dip:bind="muted" dip:target="visibility"><rect width="2" height="2"/></g>"##,
+            ),
+            "equals",
+        );
+
+        expect_error(
+            prepare_dynamic(
+                vec![("muted", boolean(false))],
+                r##"<g dip:bind="muted" dip:target="visibility" dip:equals="yes"><rect width="2" height="2"/></g>"##,
+            ),
+            "equals",
+        );
+
+        expect_error(
+            prepare_dynamic(
+                vec![("state", enumeration(&["a", "b"], "a"))],
+                r##"<g dip:bind="state" dip:target="visibility" dip:equals="unknown"><rect width="2" height="2"/></g>"##,
+            ),
+            "equals",
+        );
+
+        expect_error(
+            prepare_dynamic(
+                vec![("color", color("#E9E8DF"))],
+                r##"<rect dip:bind="color" dip:target="fill" dip:equals="x"/>"##,
+            ),
+            "equals",
+        );
+    }
+
+    #[test]
+    fn text_target_must_not_contain_child_elements() {
+        expect_error(
+            prepare_dynamic(
+                vec![("name", string(8, "EN"))],
+                r##"<text dip:bind="name" dip:target="text"><tspan>x</tspan></text>"##,
+            ),
+            "child elements",
+        );
+    }
+
+    #[test]
+    fn scale_bindings_require_a_positive_effective_value() {
+        expect_error(
+            prepare_dynamic(
+                vec![("level", number(0.0, 100.0, 0.0))],
+                r##"<rect dip:bind="level" dip:target="scale"/>"##,
+            ),
+            "scale",
+        );
+
+        expect_error(
+            prepare_dynamic(
+                vec![("level", number(0.0, 100.0, 0.0))],
+                r##"<rect dip:bind="level" dip:target="scale" dip:output-min="0" dip:output-max="1"/>"##,
+            ),
+            "scale",
+        );
+
+        prepare_dynamic(
+            vec![("level", number(0.0, 100.0, 0.0))],
+            r##"<rect dip:bind="level" dip:target="scale" dip:output-min="0.5" dip:output-max="1.5"/>"##,
+        )
+        .expect("positive scale mapping");
+    }
+
+    #[test]
+    fn numeric_targets_enforce_their_effective_ranges() {
+        expect_error(
+            prepare_dynamic(
+                vec![("level", number(0.0, 100.0, 50.0))],
+                r##"<rect dip:bind="level" dip:target="opacity"/>"##,
+            ),
+            "opacity",
+        );
+
+        expect_error(
+            prepare_dynamic(
+                vec![("radius", number(-10.0, 10.0, -10.0))],
+                r##"<circle cx="5" cy="5" dip:bind="radius" dip:target="r"/>"##,
+            ),
+            "r",
+        );
+
+        expect_error(
+            prepare_dynamic(
+                vec![("width", number(-1.0, 1.0, -1.0))],
+                r##"<rect dip:bind="width" dip:target="stroke-width"/>"##,
+            ),
+            "stroke-width",
+        );
+
+        prepare_dynamic(
+            vec![("angle", number(0.0, 360.0, 0.0))],
+            r##"<g dip:bind="angle" dip:target="rotate"><rect width="2" height="2"/></g>"##,
+        )
+        .expect("finite rotate value");
+
+        expect_error(
+            prepare_dynamic(
+                vec![("level", number(0.0, 100.0, 50.0))],
+                r##"<rect dip:bind="level" dip:target="opacity" dip:output-min="-1e308" dip:output-max="1e308"/>"##,
+            ),
+            "finite",
+        );
+    }
+
+    #[test]
+    fn partial_updates_are_validated_and_atomic() {
+        let mut icon = prepare_dynamic(
+            vec![
+                ("level", number(0.0, 100.0, 0.0)),
+                ("muted", boolean(false)),
+            ],
+            r##"
+                <rect width="10" height="10" dip:bind="level" dip:target="width"/>
+                <g dip:bind="muted" dip:target="visibility" dip:equals="true">
+                    <rect width="2" height="2"/>
+                </g>
+            "##,
+        )
+        .expect("valid partial-update icon");
+
+        let update = icon
+            .set_values(&values(&[("level", ParameterValue::Number(50.0))]))
+            .expect("valid update");
+        assert_eq!(update.changed_parameters, vec!["level".to_owned()]);
+        assert_eq!(update.affected_bindings, vec![0]);
+        assert_eq!(
+            icon.values().get("level"),
+            Some(&ParameterValue::Number(50.0))
+        );
+
+        let update = icon
+            .set_values(&values(&[("muted", ParameterValue::Boolean(true))]))
+            .expect("valid visibility update");
+        assert_eq!(update.changed_parameters, vec!["muted".to_owned()]);
+        assert_eq!(update.affected_bindings, vec![1]);
+
+        let unchanged = icon
+            .set_values(&values(&[("muted", ParameterValue::Boolean(true))]))
+            .expect("same value");
+        assert_eq!(unchanged, ParameterUpdate::default());
+
+        for patch in [
+            values(&[("level", ParameterValue::Number(101.0))]),
+            values(&[("muted", ParameterValue::String("yes".to_owned()))]),
+            values(&[("missing", ParameterValue::Boolean(true))]),
+        ] {
+            assert!(icon.set_values(&patch).is_err(), "patch must be rejected");
+            assert_eq!(
+                icon.values().get("level"),
+                Some(&ParameterValue::Number(50.0))
+            );
+            assert_eq!(
+                icon.values().get("muted"),
+                Some(&ParameterValue::Boolean(true))
+            );
+        }
+    }
+
+    #[test]
+    fn opacity_updates_must_stay_within_zero_and_one() {
+        let mut icon = prepare_dynamic(
+            vec![("level", number(0.0, 100.0, 0.0))],
+            r##"<rect dip:bind="level" dip:target="opacity"/>"##,
+        )
+        .expect("default opacity is valid");
+
+        assert!(icon
+            .set_values(&values(&[("level", ParameterValue::Number(100.0))]))
+            .is_err());
+        assert_eq!(
+            icon.values().get("level"),
+            Some(&ParameterValue::Number(0.0))
+        );
+    }
+
+    #[test]
+    fn preparation_is_deterministic() {
+        let parameters = vec![("color", color("#E9E8DF"))];
+        let body = r##"<rect width="10" height="10" dip:bind="color" dip:target="fill"/>"##;
+        let first = prepare_dynamic(parameters.clone(), body).expect("first preparation");
+        let second = prepare_dynamic(parameters, body).expect("second preparation");
+
+        assert_eq!(first.bindings(), second.bindings());
+        assert_eq!(first.values(), second.values());
+        assert_eq!(first.source_svg(), second.source_svg());
+    }
+
+    #[test]
+    fn collection_assets_cannot_escape_through_paths_or_symlinks() {
+        let collection = TempDir::new("prepare-collection");
+        let definition = dynamic_definition("../outside.svg", vec![("color", color("#E9E8DF"))]);
+        expect_error(
+            prepare_dip_icon(collection.path(), "icon", &definition),
+            "asset path",
+        );
+
+        let definition = dynamic_definition("missing.svg", vec![("color", color("#E9E8DF"))]);
+        expect_error(
+            prepare_dip_icon(collection.path(), "icon", &definition),
+            "resolve",
+        );
+
+        let definition = dynamic_definition("icon.png", vec![("color", color("#E9E8DF"))]);
+        expect_error(
+            prepare_dip_icon(collection.path(), "icon", &definition),
+            "asset path",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collection_asset_symlinks_must_stay_inside_the_collection() {
+        use std::os::unix::fs::symlink;
+
+        let outside = TempDir::new("prepare-outside");
+        let outside_asset = outside.write(
+            "outside.svg",
+            dynamic_document(
+                r##"<rect width="10" height="10" dip:bind="color" dip:target="fill"/>"##,
+            ),
+        );
+
+        let collection = TempDir::new("prepare-symlink-escape");
+        symlink(&outside_asset, collection.path().join("link.svg")).unwrap();
+        let definition = dynamic_definition("link.svg", vec![("color", color("#E9E8DF"))]);
+        expect_error(
+            prepare_dip_icon(collection.path(), "icon", &definition),
+            "outside",
+        );
+
+        let inside = TempDir::new("prepare-symlink-inside");
+        inside.write(
+            "real.svg",
+            dynamic_document(
+                r##"<rect width="10" height="10" dip:bind="color" dip:target="fill"/>"##,
+            ),
+        );
+        symlink("real.svg", inside.path().join("link.svg")).unwrap();
+        let definition = dynamic_definition("link.svg", vec![("color", color("#E9E8DF"))]);
+        prepare_dip_icon(inside.path(), "icon", &definition).expect("inside symlink is allowed");
+    }
+
+    #[test]
+    fn prepare_dip_icon_loads_a_manifest_asset() {
+        let collection = TempDir::new("prepare-asset");
+        collection.write(
+            "icons/status/example.svg",
+            dynamic_document(
+                r##"<rect width="10" height="10" dip:bind="color" dip:target="fill"/>"##,
+            ),
+        );
+        let definition = dynamic_definition(
+            "icons/status/example.svg",
+            vec![("color", color("#E9E8DF"))],
+        );
+        let icon = prepare_dip_icon(collection.path(), "example", &definition)
+            .expect("asset should prepare");
+        assert_eq!(icon.icon_id(), "example");
+        assert!(icon.asset_path().ends_with("icons/status/example.svg"));
+    }
+
+    #[test]
+    fn doctypes_entities_and_invalid_utf8_are_rejected() {
+        let definition = static_definition("icon.svg");
+        let doctype = r##"<!DOCTYPE svg [<!ENTITY x "y">]><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">&x;</svg>"##;
+        assert!(prepare_document(doctype, &definition).is_err());
+
+        assert!(
+            prepare_dip_svg(&[0xFF, 0xFE], Path::new("icon.svg"), "icon", &definition,).is_err()
+        );
+    }
+
+    #[test]
+    fn static_assets_may_declare_the_dip_namespace_without_bindings() {
+        let document = r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:dip="urn:dip:1" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"##;
+        prepare_document(document, &static_definition("icon.svg"))
+            .expect("unused DIP namespace is harmless");
+    }
+
+    #[test]
+    fn prepares_the_real_default_collection_when_present() {
+        let collection = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("repository root")
+            .join("icons/theos-default");
+        if !collection.join("manifest.json").is_file() {
+            return;
+        }
+
+        let manifest = super::super::manifest::load_manifest(&collection)
+            .expect("default collection manifest should load");
+        assert!(!manifest.icons.is_empty());
+        for (icon_id, definition) in &manifest.icons {
+            prepare_dip_icon(&collection, icon_id, definition)
+                .unwrap_or_else(|error| panic!("icon '{icon_id}' failed: {error}"));
+        }
+    }
+
+    #[test]
+    fn prepared_icon_accessors_and_formatting_are_available() {
+        let icon = prepare_dynamic(
+            vec![("color", color("#E9E8DF"))],
+            r##"<rect width="10" height="10" dip:bind="color" dip:target="fill"/>"##,
+        )
+        .expect("valid icon");
+
+        assert_eq!(icon.icon_id(), "icon");
+        assert!(icon.asset_path().ends_with("icon.svg"));
+        assert!(icon.source_svg().contains("dip:bind"));
+        assert!(icon.base_tree().size().width() > 0.0);
+        assert!(icon.definitions().contains_key("color"));
+        assert!(icon.values().contains_key("color"));
+        assert_eq!(icon.bindings().len(), 1);
+        assert!(format!("{icon:?}").contains("PreparedDipIcon"));
+
+        let error = PrepareError::new("example failure");
+        assert_eq!(format!("{error}"), "example failure");
+        assert_eq!(error.message(), "example failure");
+    }
+
+    #[test]
+    fn missing_collection_directory_is_reported() {
+        let missing = Path::new("/nonexistent/osd-dip-collection");
+        let definition = dynamic_definition("icon.svg", vec![("color", color("#E9E8DF"))]);
+        expect_error(
+            prepare_dip_icon(missing, "icon", &definition),
+            "cannot resolve",
+        );
+    }
+
+    #[test]
+    fn unreadable_asset_is_reported() {
+        let collection = TempDir::new("prepare-unreadable");
+        // A directory with a `.svg` name passes path and extension checks but
+        // cannot be read as icon bytes.
+        std::fs::create_dir(collection.path().join("asset.svg")).unwrap();
+        let definition = dynamic_definition("asset.svg", vec![("color", color("#E9E8DF"))]);
+        expect_error(
+            prepare_dip_icon(collection.path(), "icon", &definition),
+            "could not read",
+        );
+    }
+
+    #[test]
+    fn invalid_definitions_are_rejected_before_svg_processing() {
+        expect_error(
+            prepare_document(
+                &dynamic_document(
+                    r##"<rect width="10" height="10" dip:bind="color" dip:target="fill"/>"##,
+                ),
+                &dynamic_definition("icon.svg", Vec::new()),
+            ),
+            "dynamic",
+        );
+    }
+
+    #[test]
+    fn binding_target_names_round_trip() {
+        let targets = [
+            "fill",
+            "stroke",
+            "text",
+            "visibility",
+            "opacity",
+            "fill-opacity",
+            "stroke-opacity",
+            "stroke-width",
+            "stroke-dashoffset",
+            "x",
+            "y",
+            "cx",
+            "cy",
+            "r",
+            "rx",
+            "ry",
+            "width",
+            "height",
+            "font-size",
+            "rotate",
+            "scale",
+            "translate-x",
+            "translate-y",
+        ];
+        for name in targets {
+            let target = parse_binding_target(name).expect("known target");
+            assert_eq!(target_name(target), name);
+        }
+    }
+}

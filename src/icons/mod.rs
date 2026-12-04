@@ -16,7 +16,11 @@ use cairo::ImageSurface;
 use log::warn;
 
 mod load;
+mod manifest;
+mod prepare;
+mod protocol;
 mod raster;
+mod validate;
 
 #[cfg(test)]
 mod test_util;
@@ -96,8 +100,15 @@ mod tests {
         assert_eq!(raster.height(), SIZE as i32);
         // Aspect ratio is 1:2, so the icon is half as wide as tall, centered:
         // the left edge is transparent.
-        assert_eq!(alpha_at(&mut raster, 0, CENTER), 0, "left edge should be transparent");
-        assert!(alpha_at(&mut raster, CENTER, CENTER) > 0, "center should be opaque");
+        assert_eq!(
+            alpha_at(&mut raster, 0, CENTER),
+            0,
+            "left edge should be transparent"
+        );
+        assert!(
+            alpha_at(&mut raster, CENTER, CENTER) > 0,
+            "center should be opaque"
+        );
     }
 
     #[test]
@@ -111,8 +122,15 @@ mod tests {
         assert_eq!(raster.width(), SIZE as i32);
         assert_eq!(raster.height(), SIZE as i32);
         // 2:1 aspect ratio, centered vertically: the top edge is transparent.
-        assert_eq!(alpha_at(&mut raster, CENTER, 0), 0, "top edge should be transparent for 2:1 svg");
-        assert!(alpha_at(&mut raster, CENTER, CENTER) > 0, "center should be visible");
+        assert_eq!(
+            alpha_at(&mut raster, CENTER, 0),
+            0,
+            "top edge should be transparent for 2:1 svg"
+        );
+        assert!(
+            alpha_at(&mut raster, CENTER, CENTER) > 0,
+            "center should be visible"
+        );
     }
 
     #[test]

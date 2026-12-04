@@ -361,7 +361,10 @@ impl BindingTarget {
     ///
     /// DIP §6.1 — Binding attributes; §6.3 — Numeric mapping.
     pub fn supports_numeric_mapping(self) -> bool {
-        !matches!(self, Self::Fill | Self::Stroke | Self::Text | Self::Visibility)
+        !matches!(
+            self,
+            Self::Fill | Self::Stroke | Self::Text | Self::Visibility
+        )
     }
 
     /// Whether this target accepts `dip:origin`.
@@ -445,3 +448,147 @@ pub mod standard_icon_ids {
     pub const AIRPLANE_MODE: &str = "airplane-mode";
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_defaults_to_the_local_origin() {
+        assert_eq!(Origin::default(), Origin { x: 0.0, y: 0.0 });
+    }
+
+    #[test]
+    fn parameter_definitions_report_their_type_and_default() {
+        assert_eq!(
+            ParameterDefinition::Number {
+                min: 0.0,
+                max: 1.0,
+                default: 0.5,
+                unit: None,
+                description: None,
+            }
+            .parameter_type(),
+            ParameterType::Number
+        );
+        assert_eq!(
+            ParameterDefinition::Boolean {
+                default: true,
+                description: None,
+            }
+            .default_value(),
+            ParameterValue::Boolean(true)
+        );
+        assert_eq!(
+            ParameterDefinition::String {
+                max_length: 8,
+                default: "EN".to_owned(),
+                min_length: None,
+                max_bytes: None,
+                pattern: None,
+                description: None,
+            }
+            .default_value(),
+            ParameterValue::String("EN".to_owned())
+        );
+        assert_eq!(
+            ParameterDefinition::Color {
+                default: "#E9E8DF".to_owned(),
+                description: None,
+            }
+            .parameter_type(),
+            ParameterType::Color
+        );
+        assert_eq!(
+            ParameterDefinition::Enum {
+                values: vec!["a".to_owned()],
+                default: "a".to_owned(),
+                description: None,
+            }
+            .parameter_type(),
+            ParameterType::Enum
+        );
+    }
+
+    #[test]
+    fn binding_target_tables_match_the_protocol() {
+        for target in [
+            BindingTarget::Fill,
+            BindingTarget::Stroke,
+            BindingTarget::Text,
+            BindingTarget::Visibility,
+            BindingTarget::Opacity,
+            BindingTarget::FillOpacity,
+            BindingTarget::StrokeOpacity,
+            BindingTarget::StrokeWidth,
+            BindingTarget::StrokeDashoffset,
+            BindingTarget::X,
+            BindingTarget::Y,
+            BindingTarget::Cx,
+            BindingTarget::Cy,
+            BindingTarget::R,
+            BindingTarget::Rx,
+            BindingTarget::Ry,
+            BindingTarget::Width,
+            BindingTarget::Height,
+            BindingTarget::FontSize,
+            BindingTarget::Rotate,
+            BindingTarget::Scale,
+            BindingTarget::TranslateX,
+            BindingTarget::TranslateY,
+        ] {
+            match target {
+                BindingTarget::Fill | BindingTarget::Stroke => {
+                    assert!(target.accepts_parameter_type(ParameterType::Color));
+                    assert!(!target.accepts_parameter_type(ParameterType::Number));
+                }
+                BindingTarget::Text => {
+                    assert!(target.accepts_parameter_type(ParameterType::String));
+                    assert!(!target.accepts_parameter_type(ParameterType::Number));
+                }
+                BindingTarget::Visibility => {
+                    assert!(target.accepts_parameter_type(ParameterType::Boolean));
+                    assert!(target.accepts_parameter_type(ParameterType::Enum));
+                    assert!(!target.accepts_parameter_type(ParameterType::String));
+                }
+                _ => {
+                    assert!(target.accepts_parameter_type(ParameterType::Number));
+                    assert!(!target.accepts_parameter_type(ParameterType::Color));
+                }
+            }
+        }
+
+        assert!(BindingTarget::Rotate.supports_origin());
+        assert!(BindingTarget::Scale.supports_origin());
+        assert!(!BindingTarget::TranslateX.supports_origin());
+        assert!(BindingTarget::Visibility.is_visibility());
+        assert!(!BindingTarget::Opacity.is_visibility());
+        assert!(!BindingTarget::Fill.supports_numeric_mapping());
+        assert!(BindingTarget::Opacity.supports_numeric_mapping());
+    }
+
+    #[test]
+    fn icon_definitions_build_default_parameter_state() {
+        let mut parameters = BTreeMap::new();
+        parameters.insert(
+            "level".to_owned(),
+            ParameterDefinition::Number {
+                min: 0.0,
+                max: 100.0,
+                default: 42.0,
+                unit: None,
+                description: None,
+            },
+        );
+        let definition = IconDefinition {
+            file: "a.svg".to_owned(),
+            icon_type: IconType::Dynamic,
+            context: None,
+            freedesktop_names: None,
+            parameters,
+        };
+        assert_eq!(
+            definition.default_parameters().get("level"),
+            Some(&ParameterValue::Number(42.0))
+        );
+    }
+}
