@@ -23,7 +23,7 @@ use std::time::Duration;
 use log::{info, warn};
 use thiserror::Error;
 
-use crate::content::Content;
+use crate::renderer::content::Content;
 use crate::keyboard_layout::{Content as KeyboardContent, MAX_ACRONYM_CHARS, MAX_FULL_NAME_CHARS};
 use crate::level::{LevelContent, LevelError, LevelKind};
 

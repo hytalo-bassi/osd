@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
-use crate::content::KeyboardContent;
+use crate::renderer::content::KeyboardContent;
 use crate::level::{LevelContent, LevelError, LevelKind};
 
 pub const USAGE: &str = "\

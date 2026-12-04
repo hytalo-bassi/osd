@@ -22,7 +22,7 @@ use log::{debug, info, warn};
 
 use crate::animation::{Animation, FRAME_INTERVAL};
 use crate::config::{AnimationKind, Config, Horizontal, Monitor, Vertical};
-use crate::content::Content;
+use crate::renderer::content::Content;
 use crate::ipc::Server;
 use crate::renderer::{self, RenderError, Renderer};
 use crate::wayland::{self as wl, BufferMapping};
@@ -1083,7 +1083,9 @@ mod tests {
     fn size_for_matches_content_kind() {
         let config = default_config();
         // Keyboard uses the strip geometry.
-        let kb = Content::Keyboard(crate::content::KeyboardContent::new("BR", "Brasil").unwrap());
+        let kb = Content::Keyboard(
+            crate::renderer::content::KeyboardContent::new("BR", "Brasil").unwrap(),
+        );
         assert_eq!(
             Osd::size_for(&config, &kb),
             (config.geometry.width, config.geometry.height)

@@ -7,7 +7,6 @@
 mod animation;
 mod cli;
 mod config;
-mod content;
 mod icons;
 mod ipc;
 mod keyboard_layout;
@@ -24,8 +23,8 @@ use std::process::ExitCode;
 use log::{error, info, warn};
 
 use cli::{Command, USAGE};
-use content::Content;
 use ipc::Delivery;
+use renderer::content::Content;
 
 fn main() -> ExitCode {
     logging::init();

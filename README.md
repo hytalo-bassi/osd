@@ -245,8 +245,11 @@ the two arguments and a Wayland session.
 - `src/config.rs`: YAML schema, defaults, validation, path expansion.
 - `src/ipc.rs`: framed Unix-socket protocol, singleton lock, ACK, stale cleanup,
   peer credentials.
-- `src/renderer.rs`: layout calculation, Cairo panel/icon/text rendering, and
-  cheap alpha compositing into shared memory.
+- `src/renderer/`: generic rendering pipeline: Cairo drawing helpers, geometry
+  and stack layout, icons, panel backgrounds, and Pango text blocks, plus cheap
+  alpha compositing into shared memory.
+- `src/renderer/content/`: type-erased notification content and content-specific
+  layout and rendering for keyboard layouts and volume/brightness levels.
 - `src/icons/`: PNG loading through Cairo, SVG parsing/rasterization through
   `resvg`, aspect-preserving scaling.
 - `src/osd.rs`: layer-shell surface, output/scale selection, shm buffer pool,

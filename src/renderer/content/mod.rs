@@ -3,19 +3,25 @@
 //! Content is type-erased at the pipeline boundary. Each concrete content type
 //! implements `RenderableContent`, which owns its rendering behavior. This lets
 //! `Renderer::build_frame` remain unchanged when new layouts are introduced.
+//!
+//! Content-specific layout and rendering live in sibling modules:
+//! - [`keyboard_layout`] for the keyboard-layout OSD.
+//! - [`level_layout`] for volume/brightness OSDs.
 
 use std::any::Any;
 use std::fmt;
 
 use cairo::Context;
 
-use crate::keyboard_layout;
 use crate::level::{LevelContent, LevelKind};
-use crate::renderer::{Rect, RenderError, Renderer};
+use crate::renderer::{Rect, RenderError, Renderer, UiScale};
 
 use crate::config::Config;
 
-pub use keyboard_layout::Content as KeyboardContent;
+pub(crate) mod keyboard_layout;
+pub(crate) mod level_layout;
+
+pub use crate::keyboard_layout::Content as KeyboardContent;
 
 /// Behavior required by a concrete OSD content type.
 ///
@@ -29,7 +35,7 @@ pub(crate) trait RenderableContent: Any + fmt::Debug + Send + Sync {
         renderer: &mut Renderer,
         cr: &Context,
         panel: Rect,
-        scale: f64,
+        scale: UiScale,
     ) -> Result<(), RenderError>;
 
     fn clone_box(&self) -> Box<dyn RenderableContent>;
@@ -95,7 +101,7 @@ impl Content {
         renderer: &mut Renderer,
         cr: &Context,
         panel: Rect,
-        scale: f64,
+        scale: UiScale,
     ) -> Result<(), RenderError> {
         self.inner.render(renderer, cr, panel, scale)
     }
@@ -195,4 +201,3 @@ mod tests {
         assert_eq!(original.type_name(), cloned.type_name());
     }
 }
-
