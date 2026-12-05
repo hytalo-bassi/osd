@@ -13,6 +13,7 @@ use std::fmt;
 
 use cairo::Context;
 
+use crate::icon_provider::IconProvider;
 use crate::level::{LevelContent, LevelKind};
 use crate::renderer::{Rect, RenderError, Renderer, UiScale};
 
@@ -22,6 +23,14 @@ pub(crate) mod keyboard_layout;
 pub(crate) mod level_layout;
 
 pub use crate::keyboard_layout::Content as KeyboardContent;
+
+/// Per-frame services offered to content.
+///
+/// Content requests semantic icons through this boundary; it never learns
+/// where an icon came from, which protocol it uses, or how it was rasterized.
+pub(crate) struct RenderContext<'a> {
+    pub(crate) icons: &'a mut dyn IconProvider,
+}
 
 /// Behavior required by a concrete OSD content type.
 ///
@@ -36,6 +45,7 @@ pub(crate) trait RenderableContent: Any + fmt::Debug + Send + Sync {
         cr: &Context,
         panel: Rect,
         scale: UiScale,
+        context: &mut RenderContext<'_>,
     ) -> Result<(), RenderError>;
 
     fn clone_box(&self) -> Box<dyn RenderableContent>;
@@ -102,8 +112,10 @@ impl Content {
         cr: &Context,
         panel: Rect,
         scale: UiScale,
+        icons: &mut dyn IconProvider,
     ) -> Result<(), RenderError> {
-        self.inner.render(renderer, cr, panel, scale)
+        let mut context = RenderContext { icons };
+        self.inner.render(renderer, cr, panel, scale, &mut context)
     }
 
     /// Stable type label for diagnostics and protocol adapters.

@@ -22,14 +22,17 @@ use log::{debug, info, warn};
 
 use crate::animation::{Animation, FRAME_INTERVAL};
 use crate::config::{AnimationKind, Config, Horizontal, Monitor, Vertical};
-use crate::renderer::content::Content;
+use crate::icon_provider::IconProvider;
+use crate::icons::KeyboardIconProvider;
 use crate::ipc::Server;
+use crate::renderer::content::Content;
 use crate::renderer::{self, RenderError, Renderer};
 use crate::wayland::{self as wl, BufferMapping};
 
 const LAYER_NAMESPACE: &str = "osd";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
 const CONTENT_COALESCE: Duration = Duration::from_millis(16);
+const INITIAL_CONTENT_REVISION: u64 = 1;
 
 #[derive(Debug, Error)]
 pub enum OsdError {
@@ -69,6 +72,81 @@ struct FrameCache {
     revision: u64,
 }
 
+impl FrameCache {
+    /// Whether the cached frame is still valid for these parameters.
+    ///
+    /// A frame is invalidated by any change that can alter pixels: logical
+    /// size, buffer scale, or content revision.
+    fn matches(&self, width: i32, height: i32, scale: u32, revision: u64) -> bool {
+        self.width == width
+            && self.height == height
+            && self.scale == scale
+            && self.revision == revision
+    }
+}
+
+/// Advances the content revision only when visible content changed.
+fn next_revision(current: u64, changed: bool) -> u64 {
+    if changed {
+        current.wrapping_add(1)
+    } else {
+        current
+    }
+}
+
+/// Builds the icon provider, reporting discovery failures without hiding them.
+///
+/// The visual result is always the normal fallback chain; this only decides how
+/// loudly the underlying diagnostic is surfaced.
+fn icon_provider_for(content: &Content, config: &Config) -> KeyboardIconProvider {
+    match KeyboardIconProvider::from_config(config) {
+        Ok(icons) => icons,
+        Err(error) => {
+            if content.as_keyboard().is_some() {
+                warn!(
+                    "dynamic keyboard icons unavailable: {error}; using configured/built-in icon"
+                );
+            } else {
+                debug!("dynamic keyboard icons unavailable: {error}");
+            }
+            KeyboardIconProvider::disabled()
+        }
+    }
+}
+
+/// Builds and stores a frame when the cache does not already match.
+///
+/// Kept as a free function so the cache rule can be tested without a Wayland
+/// connection. The icon provider lives outside the frame cache: rebuilding a
+/// frame never discards rasterized icons.
+#[allow(clippy::too_many_arguments)]
+fn ensure_cached_frame(
+    cache: &mut Option<FrameCache>,
+    renderer: &mut Renderer,
+    content: &Content,
+    width: i32,
+    height: i32,
+    scale: u32,
+    revision: u64,
+    icons: &mut dyn IconProvider,
+) -> Result<(), RenderError> {
+    let needs_rebuild = match cache {
+        Some(cached) => !cached.matches(width, height, scale, revision),
+        None => true,
+    };
+    if needs_rebuild {
+        let surface = renderer.build_frame_with_icons(content, width, height, scale, icons)?;
+        *cache = Some(FrameCache {
+            surface,
+            width,
+            height,
+            scale,
+            revision,
+        });
+    }
+    Ok(())
+}
+
 struct BufferEntry {
     buffer: wl_buffer::WlBuffer,
     mapping: BufferMapping,
@@ -89,6 +167,7 @@ pub struct Osd {
     renderer: Renderer,
     content: Content,
     content_revision: u64,
+    icons: KeyboardIconProvider,
 
     compositor: wl_compositor::WlCompositor,
     shm: wl_shm::WlShm,
@@ -148,10 +227,12 @@ impl Osd {
         started: Instant,
     ) -> Result<Self, OsdError> {
         let requested_size = Self::size_for(&config, &content);
+        let icons = icon_provider_for(&content, &config);
         Ok(Self {
             renderer: Renderer::new(config.clone()),
             content,
-            content_revision: 1,
+            content_revision: INITIAL_CONTENT_REVISION,
+            icons,
             config,
             compositor,
             shm,
@@ -432,7 +513,7 @@ impl Osd {
             let new_size = Self::size_for(&self.config, &content);
             let resized = new_size != self.requested_size;
             self.content = content;
-            self.content_revision = self.content_revision.wrapping_add(1);
+            self.content_revision = next_revision(self.content_revision, changed);
             self.frame = None;
             if resized {
                 // The new content needs a different surface shape (keyboard
@@ -590,27 +671,16 @@ impl Osd {
         let (width, height) = self.surface_size;
         let scale = self.scale.max(1) as u32;
         let revision = self.content_revision;
-        let needs_rebuild = match &self.frame {
-            Some(cache) => {
-                cache.width != width
-                    || cache.height != height
-                    || cache.scale != scale
-                    || cache.revision != revision
-            }
-            None => true,
-        };
-        if needs_rebuild {
-            let surface = self
-                .renderer
-                .build_frame(&self.content, width, height, scale)?;
-            self.frame = Some(FrameCache {
-                surface,
-                width,
-                height,
-                scale,
-                revision,
-            });
-        }
+        ensure_cached_frame(
+            &mut self.frame,
+            &mut self.renderer,
+            &self.content,
+            width,
+            height,
+            scale,
+            revision,
+            &mut self.icons,
+        )?;
         Ok(())
     }
 
@@ -1100,6 +1170,271 @@ mod tests {
             Osd::size_for(&config, &kb),
             Osd::size_for(&config, &lv),
             "keyboard and level must request different surface sizes"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Revision, frame cache, and end-to-end pipeline
+    // ------------------------------------------------------------------
+
+    use crate::icon_provider::{IconFailureKind, IconProvider};
+    use crate::icons::IconService;
+    use crate::level::LevelKind;
+    use crate::renderer::content::KeyboardContent;
+    use cairo::Format;
+
+    fn kb(acronym: &str, name: &str) -> Content {
+        Content::Keyboard(KeyboardContent::new(acronym, name).unwrap())
+    }
+
+    fn cache(width: i32, height: i32, scale: u32, revision: u64) -> FrameCache {
+        FrameCache {
+            surface: ImageSurface::create(Format::ARgb32, 4, 4).unwrap(),
+            width,
+            height,
+            scale,
+            revision,
+        }
+    }
+
+    fn frame_pixels(surface: &ImageSurface) -> Vec<u8> {
+        let mut pixels = Vec::new();
+        surface
+            .with_data(|data| pixels.extend_from_slice(data))
+            .unwrap();
+        pixels
+    }
+
+    fn real_provider() -> Option<KeyboardIconProvider> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../icons/theos-default");
+        if !path.join("manifest.json").is_file() {
+            return None;
+        }
+        IconService::with_theme_path(&path)
+            .ok()
+            .map(KeyboardIconProvider::from_service)
+    }
+
+    #[test]
+    fn d01_initial_revision_is_one() {
+        assert_eq!(INITIAL_CONTENT_REVISION, 1);
+    }
+
+    #[test]
+    fn d02_identical_content_does_not_bump_revision() {
+        let a = kb("BR", "Brasil");
+        let b = kb("BR", "Brasil");
+        assert_eq!(a, b);
+        assert_eq!(next_revision(1, a != b), 1);
+    }
+
+    #[test]
+    fn d03_changed_acronym_bumps_revision() {
+        let a = kb("BR", "Brasil");
+        let b = kb("US", "English");
+        assert_eq!(next_revision(1, a != b), 2);
+    }
+
+    #[test]
+    fn d04_changed_label_bumps_revision() {
+        let a = kb("BR", "Brasil");
+        let b = kb("BR", "Brazil");
+        assert_eq!(next_revision(1, a != b), 2);
+    }
+
+    #[test]
+    fn d05_equal_reconstruction_does_not_bump() {
+        let a = kb("BR", "Brasil");
+        let b = kb("BR", "Brasil");
+        assert_eq!(next_revision(1, a != b), 1);
+    }
+
+    #[test]
+    fn d06_returning_to_a_previous_value_bumps_again() {
+        let a = kb("BR", "Brasil");
+        let b = kb("US", "English");
+
+        let mut revision = INITIAL_CONTENT_REVISION;
+        revision = next_revision(revision, a != b);
+        assert_eq!(revision, 2);
+        revision = next_revision(revision, b != a);
+        assert_eq!(revision, 3);
+    }
+
+    #[test]
+    fn d07_content_kind_change_bumps_revision() {
+        let keyboard = kb("BR", "Brasil");
+        let level = Content::level(LevelKind::Volume, 50);
+        assert_ne!(keyboard, level);
+        assert_eq!(next_revision(1, keyboard != level), 2);
+    }
+
+    #[test]
+    fn d08_revision_wraps_deterministically() {
+        assert_eq!(next_revision(u64::MAX, true), 0);
+    }
+
+    #[test]
+    fn d09_dynamic_to_fallback_bumps_revision() {
+        let supported = kb("BR", "Brasil");
+        let unsupported = kb("ABCDEFGHI", "Long");
+        assert_eq!(next_revision(1, supported != unsupported), 2);
+    }
+
+    #[test]
+    fn d10_fallback_to_dynamic_bumps_revision() {
+        let unsupported = kb("ABCDEFGHI", "Long");
+        let supported = kb("BR", "Brasil");
+        assert_eq!(next_revision(1, unsupported != supported), 2);
+    }
+
+    #[test]
+    fn d11_keyboard_provider_failure_is_reported_and_falls_back() {
+        let mut config = default_config();
+        config.icon.theme_path = Some(std::path::PathBuf::from("/nonexistent/osd-theme"));
+        let provider = icon_provider_for(&kb("BR", "Brasil"), &config);
+        assert!(!provider.is_enabled());
+        assert!(provider.last_failure().is_none());
+    }
+
+    #[test]
+    fn d12_non_keyboard_provider_failure_stays_quiet_and_falls_back() {
+        let mut config = default_config();
+        config.icon.theme_path = Some(std::path::PathBuf::from("/nonexistent/osd-theme"));
+        let provider = icon_provider_for(&Content::level(LevelKind::Volume, 50), &config);
+        assert!(!provider.is_enabled());
+    }
+
+    #[test]
+    fn d13_configured_theme_enables_the_provider() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../icons/theos-default");
+        if !path.join("manifest.json").is_file() {
+            eprintln!("skipping: default collection not present");
+            return;
+        }
+        let mut config = default_config();
+        config.icon.theme_path = Some(path);
+        let provider = icon_provider_for(&kb("BR", "Brasil"), &config);
+        assert!(provider.is_enabled());
+    }
+
+    #[test]
+    fn e01_frame_cache_matches_identical_parameters() {
+        assert!(cache(300, 90, 1, 1).matches(300, 90, 1, 1));
+    }
+
+    #[test]
+    fn e02_revision_change_invalidates() {
+        assert!(!cache(300, 90, 1, 1).matches(300, 90, 1, 2));
+    }
+
+    #[test]
+    fn e03_width_change_invalidates() {
+        assert!(!cache(300, 90, 1, 1).matches(320, 90, 1, 1));
+    }
+
+    #[test]
+    fn e04_height_change_invalidates() {
+        assert!(!cache(300, 90, 1, 1).matches(300, 100, 1, 1));
+    }
+
+    #[test]
+    fn e05_scale_change_invalidates() {
+        assert!(!cache(300, 90, 1, 1).matches(300, 90, 2, 1));
+    }
+
+    #[test]
+    fn e06_identical_parameters_reuse_the_frame() {
+        let cached = cache(300, 90, 1, 7);
+        assert!(cached.matches(300, 90, 1, 7));
+    }
+
+    #[test]
+    fn e12_every_dimension_must_match_exactly() {
+        let cached = cache(300, 90, 1, 1);
+        for width in [300, 320] {
+            for height in [90, 100] {
+                for scale in [1, 2] {
+                    for revision in [1, 2] {
+                        let expected = width == 300 && height == 90 && scale == 1 && revision == 1;
+                        assert_eq!(
+                            cached.matches(width, height, scale, revision),
+                            expected,
+                            "{width}x{height} scale {scale} revision {revision}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn h01_frame_and_raster_caches_are_independent() {
+        let Some(mut icons) = real_provider() else {
+            eprintln!("skipping: default collection not present");
+            return;
+        };
+        let mut renderer = Renderer::new(Config::default());
+        let mut frame: Option<FrameCache> = None;
+
+        let a = kb("BR", "Brasil");
+        let b = kb("US", "English");
+
+        ensure_cached_frame(&mut frame, &mut renderer, &a, 300, 90, 1, 1, &mut icons).unwrap();
+        assert_eq!(icons.request_count(), 1);
+        let first = frame_pixels(&frame.as_ref().unwrap().surface);
+
+        ensure_cached_frame(&mut frame, &mut renderer, &b, 300, 90, 1, 2, &mut icons).unwrap();
+        assert_eq!(icons.request_count(), 2);
+        let second = frame_pixels(&frame.as_ref().unwrap().surface);
+        assert_ne!(first, second, "layout change must alter the frame");
+
+        ensure_cached_frame(&mut frame, &mut renderer, &a, 300, 90, 1, 3, &mut icons).unwrap();
+        assert_eq!(icons.request_count(), 3);
+        assert!(
+            icons.last_raster_cache_hit(),
+            "returning to BR must reuse the rasterized icon"
+        );
+        assert_eq!(frame_pixels(&frame.as_ref().unwrap().surface), first);
+
+        // Same revision: the frame cache must skip the provider entirely.
+        ensure_cached_frame(&mut frame, &mut renderer, &a, 300, 90, 1, 3, &mut icons).unwrap();
+        assert_eq!(icons.request_count(), 3);
+    }
+
+    #[test]
+    fn h02_failed_dynamic_icon_still_builds_a_frame() {
+        let Some(mut icons) = real_provider() else {
+            eprintln!("skipping: default collection not present");
+            return;
+        };
+        let mut renderer = Renderer::new(Config::default());
+        let mut frame: Option<FrameCache> = None;
+        let unsupported = kb("ABCDEFGHI", "Long layout");
+
+        ensure_cached_frame(
+            &mut frame,
+            &mut renderer,
+            &unsupported,
+            300,
+            90,
+            1,
+            1,
+            &mut icons,
+        )
+        .unwrap();
+
+        assert!(frame.is_some(), "a failed icon must not abort the frame");
+        assert_eq!(icons.request_count(), 1);
+        assert_eq!(
+            icons.last_failure().map(|failure| failure.kind()),
+            Some(IconFailureKind::Preparation)
+        );
+        assert!(
+            frame_pixels(&frame.as_ref().unwrap().surface)
+                .iter()
+                .any(|byte| *byte != 0),
+            "fallback frame must not be blank"
         );
     }
 }

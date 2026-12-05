@@ -23,10 +23,14 @@ pub(crate) mod content;
 
 use content::Content;
 
+#[cfg(test)]
+mod architecture_tests;
+
 mod draw;
 mod geometry;
 mod icon;
 mod panel;
+mod surface;
 mod text;
 
 pub(crate) use draw::{rounded_rect, ColorExt};
@@ -36,6 +40,7 @@ pub(crate) use geometry::{
 };
 pub(crate) use icon::{clip_icon_container, draw_icon_container, IconContainerStyle, IconState};
 pub(crate) use panel::PanelStyle;
+pub(crate) use surface::draw_surface_fitted;
 pub(crate) use text::{draw_text, TextBlock, TextLine, TextStyle};
 
 const MAX_DEVICE_PIXELS: i64 = 32 * 1024 * 1024;
@@ -93,13 +98,30 @@ impl Renderer {
     }
 
     /// Render the whole panel at `width` x `height` logical pixels and the
-    /// given integer buffer scale.
+    /// given integer buffer scale, without dynamic icons.
+    ///
+    /// Kept as the provider-free entry point for tests and callers that only
+    /// need built-in glyphs; the OSD itself uses [`Self::build_frame_with_icons`].
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn build_frame(
         &mut self,
         content: &Content,
         width: i32,
         height: i32,
         scale: u32,
+    ) -> Result<ImageSurface, RenderError> {
+        let mut no_icons = crate::icon_provider::NoIcons;
+        self.build_frame_with_icons(content, width, height, scale, &mut no_icons)
+    }
+
+    /// Render the whole panel, letting content request dynamic icons.
+    pub fn build_frame_with_icons(
+        &mut self,
+        content: &Content,
+        width: i32,
+        height: i32,
+        scale: u32,
+        icons: &mut dyn crate::icon_provider::IconProvider,
     ) -> Result<ImageSurface, RenderError> {
         let ui_scale = UiScale::new(scale.clamp(1, 8) as f64);
         let device_w = (ui_scale.apply(width)).round() as i32;
@@ -129,7 +151,7 @@ impl Renderer {
             panel::draw_shadow(&cr, panel, shadow, ui_scale)?;
         }
 
-        content.render(self, &cr, panel, ui_scale)?;
+        content.render(self, &cr, panel, ui_scale, icons)?;
 
         surface.flush();
         Ok(surface)

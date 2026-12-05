@@ -106,6 +106,43 @@ struct IconState {
     values: ParameterValues,
 }
 
+/// Whether text rendering must be abandoned because no font resolved.
+fn fonts_unavailable(svg: &str, database: &resvg::usvg::fontdb::Database) -> bool {
+    super::fonts::has_text(svg) && database.faces().next().is_none()
+}
+
+/// Resolves the fonts an SVG needs, rejecting text that would render blank.
+fn prepare_fonts(svg: &str) -> Result<Arc<resvg::usvg::fontdb::Database>, IconServiceError> {
+    prepare_fonts_with(svg, super::fonts::database_for_svg(svg))
+}
+
+fn prepare_fonts_with(
+    svg: &str,
+    fonts: Arc<resvg::usvg::fontdb::Database>,
+) -> Result<Arc<resvg::usvg::fontdb::Database>, IconServiceError> {
+    if fonts_unavailable(svg, &fonts) {
+        return Err(IconServiceError::new(
+            IconErrorKind::Preparation,
+            "no usable font is available to render SVG text".to_string(),
+        ));
+    }
+    Ok(fonts)
+}
+
+/// `usvg` options for DIP rendering, backed by the fonts the SVG references.
+fn usvg_options(database: Arc<resvg::usvg::fontdb::Database>) -> resvg::usvg::Options<'static> {
+    let mut options = resvg::usvg::Options::default();
+    if let Some(family) = database
+        .faces()
+        .next()
+        .and_then(|face| face.families.first())
+    {
+        options.font_family = family.0.clone();
+    }
+    options.fontdb = database;
+    options
+}
+
 /// Renderer-independent DIP icon service.
 pub struct IconService {
     mode: Mode,
@@ -250,7 +287,8 @@ impl IconService {
                 ));
             }
         };
-        let options = resvg::usvg::Options::default();
+        let fonts = prepare_fonts(&svg)?;
+        let options = usvg_options(fonts);
         let tree = match resvg::usvg::Tree::from_str(&svg, &options) {
             Ok(tree) => tree,
             Err(error) => {
@@ -455,6 +493,35 @@ mod tests {
 
     const STATIC_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">
         <rect width="10" height="10" fill="#00FF00"/>
+    </svg>"##;
+
+    const TEXT_MANIFEST: &str = r##"{
+        "protocol": "DIP",
+        "protocol_version": "1.0",
+        "name": "Text Test Collection",
+        "author": { "name": "Test" },
+        "description": "Text binding fixture",
+        "icons": {
+            "keyboard-layout": {
+                "file": "keyboard-layout.svg",
+                "type": "dynamic",
+                "parameters": {
+                    "layout": {
+                        "type": "string",
+                        "min_length": 1,
+                        "max_length": 8,
+                        "max_bytes": 32,
+                        "default": "EN"
+                    }
+                }
+            }
+        }
+    }"##;
+
+    const TEXT_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:dip="urn:dip:1" viewBox="0 0 64 64">
+        <rect width="64" height="64" fill="#000000"/>
+        <text x="32" y="42" text-anchor="middle" font-family="sans-serif"
+              font-size="26" fill="#FFFFFF" dip:bind="layout" dip:target="text">EN</text>
     </svg>"##;
 
     fn collection(label: &str) -> TempDir {
@@ -917,6 +984,110 @@ mod tests {
         let error = service.render("example", 0, 16).unwrap_err();
         assert_eq!(error.kind(), IconErrorKind::InvalidRequest);
         assert!(!error.message().is_empty());
+    }
+
+    fn pixels(surface: &ImageSurface) -> Vec<u8> {
+        let mut copy = Vec::new();
+        surface
+            .with_data(|data| copy.extend_from_slice(data))
+            .unwrap();
+        copy
+    }
+
+    #[test]
+    #[ignore]
+    fn timing_probe() {
+        let dir = TempDir::new("service-text-timing");
+        dir.write("manifest.json", TEXT_MANIFEST);
+        dir.write("keyboard-layout.svg", TEXT_SVG);
+        let mut service = IconService::with_theme_path(dir.path()).unwrap();
+        let start = std::time::Instant::now();
+        service.render("keyboard-layout", 32, 32).expect("render");
+        eprintln!("first render: {:?}", start.elapsed());
+        let start = std::time::Instant::now();
+        service.render("keyboard-layout", 32, 32).expect("render");
+        eprintln!("second render: {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn g05_prepare_fonts_rejects_text_without_faces() {
+        let error = prepare_fonts_with(TEXT_SVG, Arc::new(resvg::usvg::fontdb::Database::new()))
+            .err()
+            .expect("text without fonts must fail");
+        assert_eq!(error.kind(), IconErrorKind::Preparation);
+        assert!(!error.message().is_empty());
+
+        // Without text there is nothing to render, so an empty database is fine.
+        assert!(prepare_fonts_with(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+            Arc::new(resvg::usvg::fontdb::Database::new())
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn g03_text_without_fonts_is_unavailable() {
+        let database = resvg::usvg::fontdb::Database::new();
+        assert!(fonts_unavailable(TEXT_SVG, &database));
+        assert!(!fonts_unavailable("<svg><rect/></svg>", &database));
+    }
+
+    #[test]
+    fn g04_usvg_options_without_faces_keeps_the_default_family() {
+        let database = Arc::new(resvg::usvg::fontdb::Database::new());
+        let options = usvg_options(database);
+        assert_eq!(
+            options.font_family,
+            resvg::usvg::Options::default().font_family
+        );
+    }
+
+    #[test]
+    fn g01_text_bindings_render_visible_pixels() {
+        let dir = TempDir::new("service-text-visible");
+        dir.write("manifest.json", TEXT_MANIFEST);
+        dir.write("keyboard-layout.svg", TEXT_SVG);
+        let mut service = IconService::with_theme_path(dir.path()).unwrap();
+
+        let rendered = service.render("keyboard-layout", 32, 32).expect("render");
+        let data = pixels(&rendered.surface);
+
+        // The background is opaque black. Text pixels are brighter.
+        assert!(
+            data.chunks_exact(4)
+                .any(|pixel| pixel[0] > 0 || pixel[1] > 0 || pixel[2] > 0),
+            "text binding rendered no visible pixels"
+        );
+    }
+
+    #[test]
+    fn g02_layout_values_change_rendered_pixels() {
+        let dir = TempDir::new("service-text-values");
+        dir.write("manifest.json", TEXT_MANIFEST);
+        dir.write("keyboard-layout.svg", TEXT_SVG);
+        let mut service = IconService::with_theme_path(dir.path()).unwrap();
+
+        let first = service
+            .render("keyboard-layout", 32, 32)
+            .expect("default render");
+        service
+            .update(
+                "keyboard-layout",
+                &values(&[(
+                    "layout",
+                    super::super::protocol::ParameterValue::String("BR".into()),
+                )]),
+            )
+            .expect("update");
+        let second = service
+            .render("keyboard-layout", 32, 32)
+            .expect("updated render");
+
+        assert_ne!(
+            pixels(&first.surface),
+            pixels(&second.surface),
+            "different layout text must change the raster"
+        );
     }
 
     #[test]

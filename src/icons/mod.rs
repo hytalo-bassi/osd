@@ -16,6 +16,8 @@ use cairo::ImageSurface;
 use log::warn;
 
 mod cache;
+mod fonts;
+mod keyboard;
 mod load;
 mod manifest;
 mod prepare;
@@ -28,6 +30,10 @@ mod service;
 mod template;
 mod theme;
 mod validate;
+
+pub(crate) use keyboard::KeyboardIconProvider;
+#[cfg(test)]
+pub(crate) use service::IconService;
 
 #[cfg(test)]
 mod test_util;

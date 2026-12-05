@@ -7,6 +7,7 @@
 mod animation;
 mod cli;
 mod config;
+mod icon_provider;
 mod icons;
 mod ipc;
 mod keyboard_layout;
