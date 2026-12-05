@@ -228,7 +228,25 @@ impl PreparedDipIcon {
     /// be reevaluated. This method updates protocol state; it does not mutate
     /// the immutable `usvg::Tree` or rasterize pixels.
     pub fn set_values(&mut self, patch: &ParameterValues) -> Result<ParameterUpdate, PrepareError> {
-        let mut candidate = self.values.clone();
+        let (candidate, update) = self.evaluate_patch(&self.values, patch)?;
+        if !update.changed_parameters.is_empty() {
+            self.values = candidate;
+        }
+        Ok(update)
+    }
+
+    /// Validate `patch` against `base` without mutating the prepared icon.
+    ///
+    /// Returns the merged candidate state and the update description. The
+    /// caller commits the candidate atomically. This lets a service keep
+    /// parameter state outside the shared, immutable prepared icon while
+    /// reusing exactly the same validation rules as [`Self::set_values`].
+    pub fn evaluate_patch(
+        &self,
+        base: &ParameterValues,
+        patch: &ParameterValues,
+    ) -> Result<(ParameterValues, ParameterUpdate), PrepareError> {
+        let mut candidate = base.clone();
 
         for (name, value) in patch {
             let definition = self.definitions.get(name).ok_or_else(|| {
@@ -271,12 +289,12 @@ impl PreparedDipIcon {
         let changed_parameters: Vec<_> = self
             .definitions
             .keys()
-            .filter(|name| self.values.get(*name) != candidate.get(*name))
+            .filter(|name| base.get(*name) != candidate.get(*name))
             .cloned()
             .collect();
 
         if changed_parameters.is_empty() {
-            return Ok(ParameterUpdate::default());
+            return Ok((candidate, ParameterUpdate::default()));
         }
 
         let changed: BTreeSet<_> = changed_parameters.iter().cloned().collect();
@@ -307,13 +325,29 @@ impl PreparedDipIcon {
             })
             .collect();
 
-        // Commit only after every supplied value and affected binding passed.
-        self.values = candidate;
+        Ok((
+            candidate,
+            ParameterUpdate {
+                changed_parameters,
+                affected_bindings,
+            },
+        ))
+    }
+}
 
-        Ok(ParameterUpdate {
-            changed_parameters,
-            affected_bindings,
-        })
+#[cfg(test)]
+impl PreparedDipIcon {
+    /// Replace the retained source to exercise defensive template parsing.
+    pub(super) fn test_set_source(&mut self, source: &str) {
+        self.source_svg = source.into();
+    }
+
+    /// Add an inconsistent binding to exercise defensive template checks.
+    pub(super) fn test_push_binding(&mut self, indices: Vec<usize>, binding: Binding) {
+        self.bindings.push(PreparedBinding {
+            element: ElementPath { indices },
+            binding,
+        });
     }
 }
 

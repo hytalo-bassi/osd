@@ -15,11 +15,18 @@ use std::fmt;
 use cairo::ImageSurface;
 use log::warn;
 
+mod cache;
 mod load;
 mod manifest;
 mod prepare;
+mod prepared_cache;
 mod protocol;
 mod raster;
+mod raster_cache;
+mod resolve;
+mod service;
+mod template;
+mod theme;
 mod validate;
 
 #[cfg(test)]

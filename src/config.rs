@@ -170,7 +170,12 @@ pub struct Typography {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Icon {
+    /// Optional single custom PNG/SVG icon (legacy path).
     pub path: Option<PathBuf>,
+    /// Optional DIP collection name; `None` means `theos-default`.
+    pub theme: Option<String>,
+    /// Optional explicit DIP collection directory.
+    pub theme_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -271,7 +276,11 @@ impl Default for Config {
                 acronym_weight: 700,
                 full_name_weight: 400,
             },
-            icon: Icon { path: None },
+            icon: Icon {
+                path: None,
+                theme: None,
+                theme_path: None,
+            },
             geometry: Geometry {
                 width: 300,
                 height: 90,
@@ -363,6 +372,8 @@ struct RawTypography {
 #[serde(default)]
 struct RawIcon {
     path: Option<String>,
+    theme: Option<String>,
+    theme_path: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -631,6 +642,18 @@ fn resolve(raw: RawConfig, home: &Path, ui: &UiTokens) -> (Config, Vec<String>) 
             .map(str::trim)
             .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("none"))
             .map(|p| expand_path(p, home)),
+        theme: raw_icon
+            .theme
+            .as_deref()
+            .map(str::trim)
+            .filter(|theme| !theme.is_empty() && !theme.eq_ignore_ascii_case("none"))
+            .map(str::to_owned),
+        theme_path: raw_icon
+            .theme_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty() && !path.eq_ignore_ascii_case("none"))
+            .map(|path| expand_path(path, home)),
     };
 
     let raw_geo = raw.geometry.unwrap_or_default();
@@ -1211,7 +1234,56 @@ mod tests {
         assert_eq!(cfg.position.vertical, Vertical::Top);
         assert_eq!(cfg.position.horizontal, Horizontal::Center);
         assert!(cfg.icon.path.is_none());
+        assert!(cfg.icon.theme.is_none());
+        assert!(cfg.icon.theme_path.is_none());
         assert!(cfg.colors.shadow.is_none());
+    }
+
+    #[test]
+    fn loads_dip_theme_configuration() {
+        let (cfg, warnings) = parse(
+            r##"
+icon:
+  theme: "theos-default"
+  theme_path: "~/icons/theos-default"
+"##,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.icon.theme.as_deref(), Some("theos-default"));
+        assert_eq!(
+            cfg.icon.theme_path,
+            Some(PathBuf::from("/home/test/icons/theos-default"))
+        );
+    }
+
+    #[test]
+    fn empty_or_none_theme_values_are_disabled_fields() {
+        for yaml in [
+            "icon:\n  theme: \"\"\n  theme_path: \"\"\n",
+            "icon:\n  theme: none\n  theme_path: none\n",
+            "icon:\n  theme: \"  \"\n  theme_path: \"  \"\n",
+        ] {
+            let (cfg, warnings) = parse(yaml);
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert!(cfg.icon.theme.is_none(), "{yaml:?}");
+            assert!(cfg.icon.theme_path.is_none(), "{yaml:?}");
+        }
+    }
+
+    #[test]
+    fn theme_configuration_preserves_the_existing_icon_path() {
+        let (cfg, warnings) = parse(
+            r##"
+icon:
+  path: "~/custom.svg"
+  theme: "custom"
+  theme_path: "/tmp/custom"
+"##,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.icon.path, Some(PathBuf::from("/home/test/custom.svg")));
+        assert_eq!(cfg.icon.theme.as_deref(), Some("custom"));
+        assert_eq!(cfg.icon.theme_path, Some(PathBuf::from("/tmp/custom")));
     }
 
     #[test]

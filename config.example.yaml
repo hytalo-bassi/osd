@@ -29,6 +29,13 @@ icon:
   # Optional PNG or SVG. Empty or "none" uses the built-in keyboard glyph.
   # A leading ~ is expanded against $HOME.
   path: ""
+  # Optional Dynamic Icon Protocol collection name. Empty or "none" uses
+  # "theos-default". Discovery searches icon.theme_path, $THEOS_ICON_PATH,
+  # then XDG config/data directories.
+  theme: ""
+  # Optional explicit DIP collection directory (contains manifest.json).
+  # A leading ~ is expanded against $HOME. Empty or "none" uses discovery.
+  theme_path: ""
 
 geometry:
   width: 300

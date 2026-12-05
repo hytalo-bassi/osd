@@ -146,6 +146,10 @@ schema. The main sections are:
 - `colors`: background, foreground, primary, secondary, border, optional shadow.
 - `typography`: font family, pixel sizes, weights.
 - `icon.path`: optional PNG/SVG; empty or `none` uses the built-in glyph.
+- `icon.theme` / `icon.theme_path`: optional Dynamic Icon Protocol collection
+  name or explicit directory. Empty or `none` selects `theos-default` through
+  the documented discovery order (`theme_path`, `$THEOS_ICON_PATH`, XDG
+  config/data directories).
 - `geometry`: panel size, padding, corner radius, icon container/size, spacing.
 - `position`: `horizontal` (`left|center|right`), `vertical`
   (`top|center|bottom`), `x`, `y`, and `monitor` (`focused` or an output name).
@@ -159,6 +163,15 @@ schema. The main sections are:
 
 Slide falls back to fade when the OSD is vertically centered or when there is
 no vertical travel distance, so it never draws identical frames.
+
+### Dynamic icons
+
+Phase 1 provides a renderer-independent `IconService` for Dynamic Icon Protocol
+collections: theme discovery, manifest-backed resolution, bounded prepared-icon
+and raster caches, atomic parameter updates, and a template state backend. It is
+not yet wired into the renderer. The template backend regenerates SVG text and
+reparses it through `usvg` on a raster-cache miss; this is a documented Phase 1
+deviation from DIP §7.4's "normal updates MUST NOT re-parse SVG XML" rule.
 
 ### Session-wide colours
 
