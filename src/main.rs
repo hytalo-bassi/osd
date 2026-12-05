@@ -6,6 +6,7 @@
 
 mod animation;
 mod cli;
+mod color;
 mod config;
 mod icon_provider;
 mod icons;
