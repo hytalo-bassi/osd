@@ -46,6 +46,7 @@ impl ManifestError {
     }
 
     /// Returns the human-readable error message.
+    #[allow(dead_code)]
     pub fn message(&self) -> &str {
         &self.message
     }

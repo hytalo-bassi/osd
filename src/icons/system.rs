@@ -596,6 +596,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     fn b24_real_collection_renders_distinct_layouts() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../icons/theos-default");
         if !path.join("manifest.json").is_file() {

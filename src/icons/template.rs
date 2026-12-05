@@ -572,7 +572,7 @@ mod tests {
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect id="r" width="10" height="10" fill="#112233"/></svg>"##;
         let icon = prepare_dip_svg(svg.as_bytes(), Path::new("icon.svg"), "icon", &definition)
             .expect("static fixture");
-        let generated = generate_svg(&icon, &icon.values()).expect("generate");
+        let generated = generate_svg(&icon, icon.values()).expect("generate");
         assert_eq!(attr(&generated, "r", "fill"), "#112233");
         assert!(!generated.contains("dip:bind"));
     }

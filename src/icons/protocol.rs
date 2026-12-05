@@ -439,12 +439,19 @@ pub struct Binding {
 ///
 /// DIP §8 — Standard system icon interfaces.
 pub mod standard_icon_ids {
+    #[allow(dead_code)]
     pub const BATTERY: &str = "battery";
+    #[allow(dead_code)]
     pub const VOLUME: &str = "volume";
+    #[allow(dead_code)]
     pub const WIFI: &str = "wifi";
+    #[allow(dead_code)]
     pub const CLOCK: &str = "clock";
+    #[allow(dead_code)]
     pub const BRIGHTNESS: &str = "brightness";
+    #[allow(dead_code)]
     pub const KEYBOARD_LAYOUT: &str = "keyboard-layout";
+    #[allow(dead_code)]
     pub const AIRPLANE_MODE: &str = "airplane-mode";
 }
 

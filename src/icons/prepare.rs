@@ -507,6 +507,7 @@ fn resolve_collection_asset(
     Ok(canonical_asset)
 }
 
+#[allow(clippy::type_complexity)]
 fn validate_and_collect_bindings(
     path: &Path,
     document: &roxmltree::Document<'_>,
@@ -873,12 +874,10 @@ fn collect_bindings(
         });
     }
 
-    let mut element_child_index = 0;
-    for child in node.children().filter(|child| child.is_element()) {
+    for (element_child_index, child) in node.children().filter(|child| child.is_element()).enumerate() {
         element_path.push(element_child_index);
         collect_bindings(path, child, element_path, definitions, output)?;
         element_path.pop();
-        element_child_index += 1;
     }
 
     Ok(())

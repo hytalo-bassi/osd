@@ -96,8 +96,8 @@ pub struct RenderedIcon {
 enum Mode {
     Disabled,
     Enabled {
-        collection: Collection,
-        theme: Theme,
+        collection: Box<Collection>,
+        theme: Box<Theme>,
     },
 }
 
@@ -156,7 +156,7 @@ impl fmt::Debug for IconService {
         let mut debug = f.debug_struct("IconService");
         match &self.mode {
             Mode::Disabled => debug.field("mode", &"disabled"),
-            Mode::Enabled { theme, .. } => debug.field("mode", &"enabled").field("theme", theme),
+            Mode::Enabled { theme, .. } => debug.field("mode", &"enabled").field("theme", theme.as_ref()),
         };
         debug
             .field("prepared", &self.prepared.stats())
@@ -221,7 +221,10 @@ impl IconService {
         let collection = Collection::open(theme.root())
             .map_err(|error| IconServiceError::new(IconErrorKind::Manifest, error.to_string()))?;
         Ok(Self {
-            mode: Mode::Enabled { collection, theme },
+            mode: Mode::Enabled {
+                collection: Box::new(collection),
+                theme: Box::new(theme),
+            },
             prepared: PreparedCache::with_default_capacity(),
             raster: RasterCache::with_defaults(),
             states: HashMap::new(),
@@ -236,7 +239,7 @@ impl IconService {
     /// The discovered collection, if enabled.
     pub fn theme(&self) -> Option<&Theme> {
         match &self.mode {
-            Mode::Enabled { theme, .. } => Some(theme),
+            Mode::Enabled { theme, .. } => Some(theme.as_ref()),
             Mode::Disabled => None,
         }
     }
@@ -368,7 +371,7 @@ impl IconService {
 
     fn enabled_collection(&self) -> Result<&Collection, IconServiceError> {
         match &self.mode {
-            Mode::Enabled { collection, .. } => Ok(collection),
+            Mode::Enabled { collection, .. } => Ok(collection.as_ref()),
             Mode::Disabled => Err(IconServiceError::new(
                 IconErrorKind::Disabled,
                 "DIP icon rendering is disabled",
@@ -1012,8 +1015,7 @@ mod tests {
     #[test]
     fn g05_prepare_fonts_rejects_text_without_faces() {
         let error = prepare_fonts_with(TEXT_SVG, Arc::new(resvg::usvg::fontdb::Database::new()))
-            .err()
-            .expect("text without fonts must fail");
+            .expect_err("text without fonts must fail");
         assert_eq!(error.kind(), IconErrorKind::Preparation);
         assert!(!error.message().is_empty());
 
@@ -1043,6 +1045,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     fn g01_text_bindings_render_visible_pixels() {
         let dir = TempDir::new("service-text-visible");
         dir.write("manifest.json", TEXT_MANIFEST);
@@ -1061,6 +1064,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     fn g02_layout_values_change_rendered_pixels() {
         let dir = TempDir::new("service-text-values");
         dir.write("manifest.json", TEXT_MANIFEST);
@@ -1091,6 +1095,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     fn renders_the_real_default_collection_when_present() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../icons/theos-default");
         if !root.join("manifest.json").is_file() {

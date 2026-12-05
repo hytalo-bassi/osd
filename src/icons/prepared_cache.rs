@@ -92,14 +92,11 @@ impl PreparedCache {
         }
 
         let tick = self.next_tick();
-        if self.entries.contains_key(&key) {
-            self.entries.insert(
-                key,
-                Entry {
-                    icon,
-                    last_used: tick,
-                },
-            );
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.entries.entry(key.clone()) {
+            entry.insert(Entry {
+                icon,
+                last_used: tick,
+            });
             return true;
         }
 

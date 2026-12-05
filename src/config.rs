@@ -4,7 +4,6 @@
 //! and falls back to a sensible default instead of preventing the OSD from
 //! appearing. A syntactically invalid YAML file falls back to the full defaults.
 
-use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -14,7 +13,7 @@ use crate::sessiond::UiTokens;
 pub const DEFAULT_FILENAME: &str = "config.yaml";
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
-pub use crate::color::{Color, ColorError};
+pub use crate::color::Color;
 
 // ---------------------------------------------------------------------------
 // Validated configuration

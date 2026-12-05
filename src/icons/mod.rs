@@ -10,6 +10,8 @@
 //! - `raster`: fitting an [`IconSource`] into a target size and drawing it.
 //! - this file: the shared [`IconSource`] type and limits used by both.
 
+#![allow(dead_code)]
+
 use std::fmt;
 
 use cairo::ImageSurface;
