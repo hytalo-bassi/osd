@@ -188,7 +188,8 @@ mod tests {
             content.as_level(),
             Some(&LevelContent {
                 kind: LevelKind::Volume,
-                percent: 100
+                percent: 100,
+                mute: crate::level::MuteState::Unmuted,
             })
         );
         assert_eq!(content.type_name(), "Level");

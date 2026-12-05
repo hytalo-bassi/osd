@@ -2,8 +2,8 @@
 //!
 //! PNG is decoded by Cairo itself (no extra decoder); SVG is parsed and
 //! rasterized by `resvg`, which is pure Rust and needs no runtime libraries.
-//! Icons are loaded once at startup. Any failure degrades to the built-in
-//! keyboard glyph drawn by the renderer.
+//! DIP icons are resolved, prepared, and rasterized on demand with prepared and
+//! raster caches. Any failure degrades to the caller's built-in glyph.
 //!
 //! Layout:
 //! - [`load`]: filesystem access, format sniffing and validation of untrusted bytes.
@@ -17,7 +17,6 @@ use log::warn;
 
 mod cache;
 mod fonts;
-mod keyboard;
 mod load;
 mod manifest;
 mod prepare;
@@ -27,14 +26,17 @@ mod raster;
 mod raster_cache;
 mod resolve;
 mod service;
+mod system;
 mod template;
 mod theme;
 mod validate;
 
-pub(crate) use keyboard::KeyboardIconProvider;
 #[cfg(test)]
 pub(crate) use service::IconService;
+pub(crate) use system::SystemIconProvider;
 
+#[cfg(test)]
+mod system_tests;
 #[cfg(test)]
 mod test_util;
 

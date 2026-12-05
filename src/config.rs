@@ -96,6 +96,36 @@ impl Color {
             f64::from(self.a) / 255.0,
         )
     }
+
+    /// Mix two colours by `t` (0 = `self`, 1 = `other`), clamping `t`.
+    ///
+    /// Used by both the procedural brightness sun and the dynamic brightness
+    /// icon so their warm-tint behaviour cannot drift apart.
+    pub fn mix(self, other: Color, t: f64) -> Color {
+        let t = t.clamp(0.0, 1.0);
+        let channel = |a: u8, b: u8| -> u8 {
+            (f64::from(a) + (f64::from(b) - f64::from(a)) * t)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        Color {
+            r: channel(self.r, other.r),
+            g: channel(self.g, other.g),
+            b: channel(self.b, other.b),
+            a: channel(self.a, other.a),
+        }
+    }
+
+    /// Format as `#RRGGBB`, or `#RRGGBBAA` when not fully opaque.
+    ///
+    /// The result is valid for the DIP `color` parameter type.
+    pub fn to_hex(self) -> String {
+        if self.a == 255 {
+            format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
+        } else {
+            format!("#{:02X}{:02X}{:02X}{:02X}", self.r, self.g, self.b, self.a)
+        }
+    }
 }
 
 impl fmt::Debug for Color {
@@ -799,7 +829,13 @@ fn resolve(raw: RawConfig, home: &Path, ui: &UiTokens) -> (Config, Vec<String>) 
     };
 
     let raw_level = raw.level.unwrap_or_default();
-    let level = resolve_level(raw_level, &Config::default(), global_accent, home, &mut warnings);
+    let level = resolve_level(
+        raw_level,
+        &Config::default(),
+        global_accent,
+        home,
+        &mut warnings,
+    );
 
     (
         Config {
@@ -878,10 +914,38 @@ fn resolve_level(
         warnings,
     );
     let slider = LevelSlider {
-        width: int_in_range(raw_slider.width, ds.width, 4, width, "level.slider.width", warnings),
-        height: int_in_range(raw_slider.height, ds.height, 1, height, "level.slider.height", warnings),
-        radius: int_in_range(raw_slider.radius, ds.radius, 0, ds.height, "level.slider.radius", warnings),
-        gap: int_in_range(raw_slider.gap, ds.gap, 0, height, "level.slider.gap", warnings),
+        width: int_in_range(
+            raw_slider.width,
+            ds.width,
+            4,
+            width,
+            "level.slider.width",
+            warnings,
+        ),
+        height: int_in_range(
+            raw_slider.height,
+            ds.height,
+            1,
+            height,
+            "level.slider.height",
+            warnings,
+        ),
+        radius: int_in_range(
+            raw_slider.radius,
+            ds.radius,
+            0,
+            ds.height,
+            "level.slider.radius",
+            warnings,
+        ),
+        gap: int_in_range(
+            raw_slider.gap,
+            ds.gap,
+            0,
+            height,
+            "level.slider.gap",
+            warnings,
+        ),
         track: color_with_global(
             raw_slider.track.as_deref(),
             None,
@@ -895,14 +959,30 @@ fn resolve_level(
     let raw_text = raw.text.unwrap_or_default();
     let dt = &d.text;
     let text = LevelText {
-        size: float_in_range(raw_text.size, dt.size, 6.0, 512.0, "level.text.size", warnings),
-        weight: weight(raw_text.weight.as_deref(), dt.weight, "level.text.weight", warnings),
+        size: float_in_range(
+            raw_text.size,
+            dt.size,
+            6.0,
+            512.0,
+            "level.text.size",
+            warnings,
+        ),
+        weight: weight(
+            raw_text.weight.as_deref(),
+            dt.weight,
+            "level.text.weight",
+            warnings,
+        ),
         gap: int_in_range(raw_text.gap, dt.gap, 0, height, "level.text.gap", warnings),
     };
 
     let raw_bright = raw.brightness.unwrap_or_default();
-    let warm = optional_color(raw_bright.warm.as_deref(), "level.brightness.warm", warnings)
-        .unwrap_or(d.brightness.warm);
+    let warm = optional_color(
+        raw_bright.warm.as_deref(),
+        "level.brightness.warm",
+        warnings,
+    )
+    .unwrap_or(d.brightness.warm);
 
     LevelConfig {
         width,
@@ -1469,6 +1549,59 @@ timer:
     }
 
     #[test]
+    fn colour_mix_interpolates_and_clamps() {
+        let black = Color {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 255,
+        };
+        let white = Color {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 255,
+        };
+        assert_eq!(black.mix(white, 0.0), black);
+        assert_eq!(black.mix(white, 1.0), white);
+        assert_eq!(black.mix(white, -2.0), black);
+        assert_eq!(black.mix(white, 2.0), white);
+        assert_eq!(
+            black.mix(white, 0.5),
+            Color {
+                r: 128,
+                g: 128,
+                b: 128,
+                a: 255
+            }
+        );
+    }
+
+    #[test]
+    fn colour_to_hex_formats_opaque_and_translucent() {
+        assert_eq!(
+            Color {
+                r: 1,
+                g: 2,
+                b: 3,
+                a: 255
+            }
+            .to_hex(),
+            "#010203"
+        );
+        assert_eq!(
+            Color {
+                r: 0x11,
+                g: 0x22,
+                b: 0x33,
+                a: 0x44
+            }
+            .to_hex(),
+            "#11223344"
+        );
+    }
+
+    #[test]
     fn parses_all_colour_formats() {
         assert_eq!(
             Color::parse("#abc").unwrap(),
@@ -1530,10 +1663,8 @@ timer:
 
     #[test]
     fn level_distinct_fill_overrides_accent() {
-        let (cfg, warnings) = parse_with_tokens(
-            "level:\n  slider:\n    fill: \"#FF9900\"\n",
-            &tokens(),
-        );
+        let (cfg, warnings) =
+            parse_with_tokens("level:\n  slider:\n    fill: \"#FF9900\"\n", &tokens());
         assert_eq!(cfg.level.slider.fill, Color::parse("#FF9900").unwrap());
         assert!(warnings.is_empty());
     }

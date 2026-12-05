@@ -211,9 +211,7 @@ mod tests {
     use crate::renderer::content::Content;
 
     fn keyboard_content() -> Content {
-        Content::Keyboard(
-            crate::renderer::content::KeyboardContent::new("BR", "Brasil").unwrap(),
-        )
+        Content::Keyboard(crate::renderer::content::KeyboardContent::new("BR", "Brasil").unwrap())
     }
 
     fn kb(acronym: &str, name: &str) -> Content {

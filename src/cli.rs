@@ -4,13 +4,13 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
+use crate::level::{LevelContent, LevelError, LevelKind, MuteState};
 use crate::renderer::content::KeyboardContent;
-use crate::level::{LevelContent, LevelError, LevelKind};
 
 pub const USAGE: &str = "\
 Usage:
   osd [OPTIONS] keyboard-layout <ACRONYM> <FULL_NAME>
-  osd [OPTIONS] volume <0-100>
+  osd [OPTIONS] volume <0-100> [--muted]
   osd [OPTIONS] brightness <0-100>
   osd --help
   osd --version
@@ -58,6 +58,10 @@ pub enum CliError {
     InvalidLevelPercent(String, String),
     #[error("unexpected argument `{0}`")]
     UnexpectedArgument(String),
+    #[error("`{0}` does not support `--muted`")]
+    MuteNotSupported(String),
+    #[error("`--muted` was supplied more than once")]
+    DuplicateMute,
     #[error(transparent)]
     InvalidContent(#[from] crate::keyboard_layout::ContentError),
     #[error(transparent)]
@@ -133,15 +137,7 @@ where
                 LevelKind::Brightness
             };
             let name = args[index].clone();
-            let rest = &args[index + 1..];
-            if rest.is_empty() {
-                return Err(CliError::MissingLevelArgument(name));
-            }
-            if rest.len() > 1 {
-                return Err(CliError::UnexpectedArgument(rest[1].clone()));
-            }
-            let percent = parse_percent(&name, &rest[0])?;
-            Command::Level(LevelContent::new(kind, percent))
+            Command::Level(parse_level(&name, kind, &args[index + 1..])?)
         }
         "help" => Command::Help,
         "version" => Command::Version,
@@ -149,6 +145,35 @@ where
     };
 
     Ok(Args { config, command })
+}
+
+/// Parse the arguments that follow `volume` or `brightness`.
+///
+/// The percentage is required; `--muted` is optional for volume only and may
+/// appear before or after the percentage. Brightness rejects it explicitly
+/// rather than silently ignoring a state it cannot represent.
+fn parse_level(name: &str, kind: LevelKind, args: &[String]) -> Result<LevelContent, CliError> {
+    let mut percent = None;
+    let mut mute = MuteState::Unmuted;
+
+    for arg in args {
+        if arg == "--muted" {
+            if kind == LevelKind::Brightness {
+                return Err(CliError::MuteNotSupported(name.to_owned()));
+            }
+            if mute == MuteState::Muted {
+                return Err(CliError::DuplicateMute);
+            }
+            mute = MuteState::Muted;
+        } else if percent.is_none() {
+            percent = Some(parse_percent(name, arg)?);
+        } else {
+            return Err(CliError::UnexpectedArgument(arg.clone()));
+        }
+    }
+
+    let percent = percent.ok_or_else(|| CliError::MissingLevelArgument(name.to_owned()))?;
+    Ok(LevelContent::new(kind, percent).with_mute(mute))
 }
 
 /// Parse a `0..=100` percentage, accepting values above 100 by clamping them
@@ -160,7 +185,10 @@ fn parse_percent(name: &str, raw: &str) -> Result<u8, CliError> {
         .parse()
         .map_err(|_| CliError::InvalidLevelPercent(name.to_owned(), raw.to_owned()))?;
     if value < 0 {
-        return Err(CliError::InvalidLevelPercent(name.to_owned(), raw.to_owned()));
+        return Err(CliError::InvalidLevelPercent(
+            name.to_owned(),
+            raw.to_owned(),
+        ));
     }
     Ok(value.min(100) as u8)
 }
@@ -324,5 +352,123 @@ mod tests {
             parse_str(&["volume", "50", "extra"]).unwrap_err(),
             CliError::UnexpectedArgument("extra".into())
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 3: explicit mute transport
+    // ------------------------------------------------------------------
+
+    fn level_command(args: &[&str]) -> LevelContent {
+        match parse_str(args).unwrap().command {
+            Command::Level(content) => content,
+            other => panic!("expected level command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn b01_volume_defaults_to_unmuted() {
+        let content = level_command(&["volume", "73"]);
+        assert_eq!(content, LevelContent::new(LevelKind::Volume, 73));
+        assert_eq!(content.mute, MuteState::Unmuted);
+    }
+
+    #[test]
+    fn b02_accepts_muted_after_the_level() {
+        let content = level_command(&["volume", "73", "--muted"]);
+        assert_eq!(content.percent, 73);
+        assert_eq!(content.mute, MuteState::Muted);
+    }
+
+    #[test]
+    fn b03_accepts_muted_before_the_level() {
+        let content = level_command(&["volume", "--muted", "73"]);
+        assert_eq!(content.percent, 73);
+        assert_eq!(content.mute, MuteState::Muted);
+    }
+
+    #[test]
+    fn b04_zero_volume_can_be_explicitly_muted() {
+        let content = level_command(&["volume", "0", "--muted"]);
+        assert_eq!(content.percent, 0);
+        assert_eq!(content.mute, MuteState::Muted);
+    }
+
+    #[test]
+    fn b05_zero_volume_defaults_to_unmuted() {
+        let content = level_command(&["volume", "0"]);
+        assert_eq!(content.percent, 0);
+        assert_eq!(content.mute, MuteState::Unmuted);
+    }
+
+    #[test]
+    fn b06_maximum_volume_can_be_muted() {
+        let content = level_command(&["volume", "100", "--muted"]);
+        assert_eq!(content.percent, 100);
+        assert_eq!(content.mute, MuteState::Muted);
+    }
+
+    #[test]
+    fn b07_brightness_rejects_mute() {
+        assert_eq!(
+            parse_str(&["brightness", "40", "--muted"]).unwrap_err(),
+            CliError::MuteNotSupported("brightness".into())
+        );
+        assert_eq!(
+            parse_str(&["brightness", "--muted", "40"]).unwrap_err(),
+            CliError::MuteNotSupported("brightness".into())
+        );
+    }
+
+    #[test]
+    fn b08_duplicate_mute_is_rejected() {
+        assert_eq!(
+            parse_str(&["volume", "50", "--muted", "--muted"]).unwrap_err(),
+            CliError::DuplicateMute
+        );
+    }
+
+    #[test]
+    fn b09_unknown_level_flag_is_rejected() {
+        assert_eq!(
+            parse_str(&["volume", "50", "--quiet"]).unwrap_err(),
+            CliError::UnexpectedArgument("--quiet".into())
+        );
+    }
+
+    #[test]
+    fn b10_legacy_clamping_is_unchanged() {
+        let content = level_command(&["volume", "150"]);
+        assert_eq!(content.percent, 100);
+        assert_eq!(content.mute, MuteState::Unmuted);
+    }
+
+    #[test]
+    fn b11_mute_without_a_level_is_rejected() {
+        assert_eq!(
+            parse_str(&["volume", "--muted"]).unwrap_err(),
+            CliError::MissingLevelArgument("volume".into())
+        );
+    }
+
+    #[test]
+    fn b12_negative_level_with_mute_is_rejected() {
+        assert_eq!(
+            parse_str(&["volume", "-5", "--muted"]).unwrap_err(),
+            CliError::InvalidLevelPercent("volume".into(), "-5".into())
+        );
+    }
+
+    #[test]
+    fn b13_non_numeric_brightness_is_still_rejected() {
+        assert_eq!(
+            parse_str(&["brightness", "abc"]).unwrap_err(),
+            CliError::InvalidLevelPercent("brightness".into(), "abc".into())
+        );
+    }
+
+    #[test]
+    fn b14_usage_documents_the_mute_flag() {
+        assert!(USAGE.contains("volume <0-100> [--muted]"));
+        assert!(USAGE.contains("brightness <0-100>"));
     }
 }

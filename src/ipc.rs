@@ -23,9 +23,9 @@ use std::time::Duration;
 use log::{info, warn};
 use thiserror::Error;
 
-use crate::renderer::content::Content;
 use crate::keyboard_layout::{Content as KeyboardContent, MAX_ACRONYM_CHARS, MAX_FULL_NAME_CHARS};
-use crate::level::{LevelContent, LevelError, LevelKind};
+use crate::level::{LevelContent, LevelError, LevelKind, MuteState};
+use crate::renderer::content::Content;
 
 const MAGIC: &[u8; 4] = b"OSD1";
 const VERSION: u8 = 1;
@@ -101,14 +101,19 @@ fn encode_keyboard(content: &KeyboardContent) -> Result<Vec<u8>, MessageError> {
 fn encode_level(content: &LevelContent) -> Result<Vec<u8>, MessageError> {
     content.validate()?;
     // Level payload reuses the two length slots: byte 6 = kind, byte 7 = percent,
-    // bytes 8..10 reserved (zero). Total message is exactly HEADER_LEN.
+    // byte 8 = mute code, byte 9 reserved (zero). Total message is HEADER_LEN.
+    //
+    // Using the previously reserved byte keeps version 1 compatible: old
+    // unmuted messages decode identically, and old decoders reject a muted
+    // message deterministically instead of reinterpreting it.
     let mut out = Vec::with_capacity(HEADER_LEN);
     out.extend_from_slice(MAGIC);
     out.push(VERSION);
     out.push(KIND_LEVEL);
     out.push(content.kind.code());
     out.push(content.percent);
-    out.extend_from_slice(&0u16.to_le_bytes());
+    out.push(content.mute.code());
+    out.push(0);
     Ok(out)
 }
 
@@ -161,15 +166,17 @@ fn decode_keyboard(data: &[u8]) -> Result<KeyboardContent, MessageError> {
 }
 
 fn decode_level(data: &[u8]) -> Result<LevelContent, MessageError> {
-    // A level message is exactly HEADER_LEN bytes with reserved slots zero.
+    // A level message is exactly HEADER_LEN bytes. Byte 8 is the mute code;
+    // byte 9 remains reserved and must stay zero.
     if data.len() != HEADER_LEN {
         return Err(MessageError::BadLength);
     }
-    if data[8] != 0 || data[9] != 0 {
+    if data[9] != 0 {
         return Err(MessageError::BadLength);
     }
     let kind = LevelKind::from_code(data[6])?;
-    let content = LevelContent::new(kind, data[7]);
+    let mute = MuteState::from_code(data[8])?;
+    let content = LevelContent::new(kind, data[7]).with_mute(mute);
     content.validate()?;
     Ok(content)
 }
@@ -513,6 +520,10 @@ mod tests {
         Content::Level(LevelContent::new(kind, percent))
     }
 
+    fn level_with_mute(kind: LevelKind, percent: u8, mute: MuteState) -> Content {
+        Content::Level(LevelContent::new(kind, percent).with_mute(mute))
+    }
+
     #[test]
     fn message_roundtrip_with_unicode() {
         let c = content("BR", "Português (Brasil)");
@@ -553,10 +564,7 @@ mod tests {
         data.push(LevelKind::Volume.code());
         data.push(200);
         data.extend_from_slice(&0u16.to_le_bytes());
-        assert_eq!(
-            decode(&data).unwrap(),
-            level(LevelKind::Volume, 100)
-        );
+        assert_eq!(decode(&data).unwrap(), level(LevelKind::Volume, 100));
     }
 
     #[test]
@@ -569,16 +577,20 @@ mod tests {
         bad.push(9);
         bad.push(50);
         bad.extend_from_slice(&0u16.to_le_bytes());
-        assert_eq!(decode(&bad).unwrap_err(), MessageError::InvalidLevel(LevelError::UnknownKind(9)));
+        assert_eq!(
+            decode(&bad).unwrap_err(),
+            MessageError::InvalidLevel(LevelError::UnknownKind(9))
+        );
 
-        // Non-zero reserved slot.
+        // Non-zero final reserved byte (byte 9). Byte 8 is now the mute flag.
         let mut bad = Vec::new();
         bad.extend_from_slice(MAGIC);
         bad.push(VERSION);
         bad.push(KIND_LEVEL);
         bad.push(LevelKind::Volume.code());
         bad.push(50);
-        bad.extend_from_slice(&1u16.to_le_bytes());
+        bad.push(MuteState::Unmuted.code());
+        bad.push(1);
         assert_eq!(decode(&bad).unwrap_err(), MessageError::BadLength);
 
         // Trailing byte on an otherwise valid level message.
@@ -586,6 +598,191 @@ mod tests {
         let mut trailing = encode(&c).unwrap();
         trailing.push(0);
         assert_eq!(decode(&trailing).unwrap_err(), MessageError::BadLength);
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 3: mute transport through the reserved level byte
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn c01_unmuted_volume_round_trips_with_zero_mute_byte() {
+        let content = level(LevelKind::Volume, 40);
+        let bytes = encode(&content).unwrap();
+        assert_eq!(bytes.len(), HEADER_LEN);
+        assert_eq!(bytes[8], MuteState::Unmuted.code());
+        assert_eq!(decode(&bytes).unwrap(), content);
+    }
+
+    #[test]
+    fn c02_muted_volume_round_trips_with_one_mute_byte() {
+        let content = level_with_mute(LevelKind::Volume, 40, MuteState::Muted);
+        let bytes = encode(&content).unwrap();
+        assert_eq!(bytes.len(), HEADER_LEN);
+        assert_eq!(bytes[8], MuteState::Muted.code());
+        assert_eq!(decode(&bytes).unwrap(), content);
+    }
+
+    #[test]
+    fn c03_zero_volume_mute_states_decode_distinctly() {
+        let unmuted = level_with_mute(LevelKind::Volume, 0, MuteState::Unmuted);
+        let muted = level_with_mute(LevelKind::Volume, 0, MuteState::Muted);
+        assert_ne!(unmuted, muted);
+        assert_eq!(decode(&encode(&unmuted).unwrap()).unwrap(), unmuted);
+        assert_eq!(decode(&encode(&muted).unwrap()).unwrap(), muted);
+    }
+
+    #[test]
+    fn c04_nonzero_muted_volume_round_trips() {
+        let content = level_with_mute(LevelKind::Volume, 73, MuteState::Muted);
+        assert_eq!(decode(&encode(&content).unwrap()).unwrap(), content);
+    }
+
+    #[test]
+    fn c05_brightness_round_trips_as_unmuted() {
+        let content = level(LevelKind::Brightness, 40);
+        let bytes = encode(&content).unwrap();
+        assert_eq!(bytes[8], MuteState::Unmuted.code());
+        assert_eq!(decode(&bytes).unwrap(), content);
+    }
+
+    #[test]
+    fn c06_brightness_with_the_mute_bit_is_rejected() {
+        let mut data = Vec::new();
+        data.extend_from_slice(MAGIC);
+        data.push(VERSION);
+        data.push(KIND_LEVEL);
+        data.push(LevelKind::Brightness.code());
+        data.push(40);
+        data.push(MuteState::Muted.code());
+        data.push(0);
+        assert_eq!(
+            decode(&data).unwrap_err(),
+            MessageError::InvalidLevel(LevelError::MuteNotSupported)
+        );
+    }
+
+    #[test]
+    fn c07_invalid_mute_codes_are_rejected() {
+        let mut data = Vec::new();
+        data.extend_from_slice(MAGIC);
+        data.push(VERSION);
+        data.push(KIND_LEVEL);
+        data.push(LevelKind::Volume.code());
+        data.push(50);
+        data.push(2);
+        data.push(0);
+        assert_eq!(
+            decode(&data).unwrap_err(),
+            MessageError::InvalidLevel(LevelError::UnknownMute(2))
+        );
+    }
+
+    #[test]
+    fn c08_final_reserved_byte_must_be_zero() {
+        let mut data = Vec::new();
+        data.extend_from_slice(MAGIC);
+        data.push(VERSION);
+        data.push(KIND_LEVEL);
+        data.push(LevelKind::Volume.code());
+        data.push(50);
+        data.push(MuteState::Unmuted.code());
+        data.push(1);
+        assert_eq!(decode(&data).unwrap_err(), MessageError::BadLength);
+    }
+
+    #[test]
+    fn c09_legacy_unmuted_message_decodes_unchanged() {
+        let mut data = Vec::new();
+        data.extend_from_slice(MAGIC);
+        data.push(VERSION);
+        data.push(KIND_LEVEL);
+        data.push(LevelKind::Volume.code());
+        data.push(55);
+        data.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(
+            decode(&data).unwrap(),
+            level_with_mute(LevelKind::Volume, 55, MuteState::Unmuted)
+        );
+    }
+
+    #[test]
+    fn c10_level_messages_keep_their_length() {
+        for content in [
+            level(LevelKind::Volume, 0),
+            level_with_mute(LevelKind::Volume, 0, MuteState::Muted),
+            level(LevelKind::Brightness, 100),
+        ] {
+            assert_eq!(encode(&content).unwrap().len(), HEADER_LEN);
+        }
+    }
+
+    #[test]
+    fn c11_clamping_preserves_the_mute_state() {
+        let mut data = Vec::new();
+        data.extend_from_slice(MAGIC);
+        data.push(VERSION);
+        data.push(KIND_LEVEL);
+        data.push(LevelKind::Volume.code());
+        data.push(200);
+        data.push(MuteState::Muted.code());
+        data.push(0);
+        assert_eq!(
+            decode(&data).unwrap(),
+            level_with_mute(LevelKind::Volume, 100, MuteState::Muted)
+        );
+    }
+
+    #[test]
+    fn c12_delivery_transports_mute_to_the_server() {
+        let base = temp_base();
+        let paths = SocketPaths::from_runtime_dir(&base);
+        let server = match deliver(&level(LevelKind::Volume, 42), &paths).unwrap() {
+            Delivery::Server(server) => server,
+            Delivery::Sent => panic!("expected to become server"),
+        };
+
+        let client_paths = paths.clone();
+        let muted = level_with_mute(LevelKind::Volume, 42, MuteState::Muted);
+        let handle = std::thread::spawn(move || {
+            deliver(&muted, &client_paths).map(|d| matches!(d, Delivery::Sent))
+        });
+
+        let mut received = Vec::new();
+        for _ in 0..100 {
+            received.extend(server.accept_updates(4));
+            if !received.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(handle.join().unwrap().unwrap());
+        assert_eq!(
+            received.last(),
+            Some(&level_with_mute(LevelKind::Volume, 42, MuteState::Muted))
+        );
+
+        drop(server);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn c13_percent_boundaries_round_trip_with_both_mute_states() {
+        for percent in [0, 1, 100] {
+            for mute in [MuteState::Unmuted, MuteState::Muted] {
+                let content = level_with_mute(LevelKind::Volume, percent, mute);
+                assert_eq!(decode(&encode(&content).unwrap()).unwrap(), content);
+            }
+        }
+    }
+
+    #[test]
+    fn c14_unknown_message_kind_is_still_rejected() {
+        let mut data = Vec::new();
+        data.extend_from_slice(MAGIC);
+        data.push(VERSION);
+        data.push(9);
+        data.extend_from_slice(&[0; HEADER_LEN - 6]);
+        assert_eq!(decode(&data).unwrap_err(), MessageError::UnknownKind(9));
     }
 
     #[test]

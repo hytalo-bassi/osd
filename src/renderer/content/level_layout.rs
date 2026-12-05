@@ -10,14 +10,15 @@ use cairo::Context;
 use pango::Alignment;
 
 use crate::config::{Color, Config, LevelConfig, LevelSlider};
+use crate::icon_provider::IconRequest;
 use crate::level::{LevelContent, LevelKind};
 use crate::renderer::{
-    draw_icon_container, draw_text, rounded_rect, Align, ColorExt, IconContainerStyle, IconSlot,
-    Insets, PanelStyle, Rect, RenderError, Renderer, Stack, StackItem, TextBlock, TextLine,
-    TextStyle, UiScale, MIN_CONTAINER_SIZE,
+    draw_icon_container, draw_surface_fitted, draw_text, rounded_rect, Align, ColorExt,
+    IconContainerStyle, IconSlot, Insets, PanelStyle, Rect, RenderError, Renderer, Stack,
+    StackItem, TextBlock, TextLine, TextStyle, UiScale, MIN_CONTAINER_SIZE,
 };
 
-use super::RenderableContent;
+use super::{RenderContext, RenderableContent};
 
 /// Minimum gap between the panel's top edge and its content, in logical pixels.
 const MIN_TOP_MARGIN: f64 = 1.0;
@@ -107,6 +108,7 @@ impl RenderableContent for LevelContent {
         cr: &Context,
         panel: Rect,
         scale: UiScale,
+        context: &mut RenderContext<'_>,
     ) -> Result<(), RenderError> {
         let config = renderer.config();
         let layout = compute_level_layout(&config.level, panel, scale);
@@ -123,23 +125,45 @@ impl RenderableContent for LevelContent {
         };
         draw_icon_container(cr, layout.slot, style)?;
 
-        match self.kind {
-            LevelKind::Brightness => draw_sun(
-                cr,
-                layout.slot.icon,
-                self.percent,
-                config.colors.foreground,
-                config.level.brightness.warm,
-                scale.factor(),
-            ),
-            LevelKind::Volume => draw_speaker(
-                cr,
-                layout.slot.icon,
-                self.percent,
-                config.colors.foreground,
-                config.level.volume_show_mute_mark,
-                scale.factor(),
-            ),
+        // Dynamic icon first; the established procedural glyph is the fallback.
+        // Content only describes semantic state; the provider owns DIP mapping.
+        let width = layout.slot.icon.w.round().max(1.0) as u32;
+        let height = layout.slot.icon.h.round().max(1.0) as u32;
+        let request = match self.kind {
+            LevelKind::Volume => IconRequest::Volume {
+                level: self.percent,
+                muted: self.is_muted(),
+            },
+            LevelKind::Brightness => IconRequest::Brightness {
+                level: self.percent,
+            },
+        };
+        let dynamic = context.icons.provide(request, width, height);
+        let drawn = match dynamic {
+            Some(surface) => draw_surface_fitted(cr, &surface, layout.slot.icon)?,
+            None => false,
+        };
+
+        if !drawn {
+            match self.kind {
+                LevelKind::Brightness => draw_sun(
+                    cr,
+                    layout.slot.icon,
+                    self.percent,
+                    config.colors.foreground,
+                    config.level.brightness.warm,
+                    scale.factor(),
+                ),
+                LevelKind::Volume => draw_speaker(
+                    cr,
+                    layout.slot.icon,
+                    self.percent,
+                    self.is_muted(),
+                    config.colors.foreground,
+                    config.level.volume_show_mute_mark,
+                    scale.factor(),
+                ),
+            }
         }
 
         draw_slider(cr, &config.level.slider, layout.slider, self.percent, scale)?;
@@ -204,28 +228,13 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 {
     a + (b - a) * t.clamp(0.0, 1.0)
 }
 
-/// Mix two colours by `t` (0 = a, 1 = b).
-fn mix_color(a: Color, b: Color, t: f64) -> Color {
-    let ch = |x: u8, y: u8| -> u8 {
-        (lerp(f64::from(x), f64::from(y), t))
-            .round()
-            .clamp(0.0, 255.0) as u8
-    };
-    Color {
-        r: ch(a.r, b.r),
-        g: ch(a.g, b.g),
-        b: ch(a.b, b.b),
-        a: ch(a.a, b.a),
-    }
-}
-
 /// A sun whose disc grows and whose rays fade in as `percent` rises. Near 10%
 /// it is a plain circle; near 100% it is a full bright sun.
 fn draw_sun(cr: &Context, icon: Rect, percent: u8, base: Color, warm: Color, scale: f64) {
     let t = (f64::from(percent) / 100.0).clamp(0.0, 1.0);
     let cx = icon.x + icon.w / 2.0;
     let cy = icon.y + icon.h / 2.0;
-    let color = mix_color(base, warm, (t - 0.4) / 0.6);
+    let color = base.mix(warm, (t - 0.4) / 0.6);
 
     // Disc: 0.30 (dim) -> 0.55 (bright) of the icon box.
     let disc_r = icon.w * lerp(0.30, 0.55, t) / 2.0;
@@ -256,11 +265,13 @@ fn draw_sun(cr: &Context, icon: Rect, percent: u8, base: Color, warm: Color, sca
 }
 
 /// A speaker whose cone is constant and whose wave arcs appear (one, two,
-/// three) as `percent` rises. At 0% an optional mute cross is drawn.
+/// three) as `percent` rises. An explicit mute state hides the waves and draws
+/// an optional cross; a zero level while unmuted draws the body only.
 fn draw_speaker(
     cr: &Context,
     icon: Rect,
     percent: u8,
+    muted: bool,
     color: Color,
     show_mute_mark: bool,
     scale: f64,
@@ -297,7 +308,7 @@ fn draw_speaker(
     rounded_rect(cr, body, (body_w * 0.15).max(0.5 * scale));
     cr.fill().unwrap_or(());
 
-    if percent == 0 {
+    if muted {
         if show_mute_mark {
             // Small × to the right of the cone.
             let mx = cone_right + icon.w * 0.10;
@@ -311,6 +322,10 @@ fn draw_speaker(
             cr.line_to(mx - r, cy + r);
             cr.stroke().unwrap_or(());
         }
+        return;
+    }
+
+    if percent == 0 {
         return;
     }
 
@@ -378,5 +393,468 @@ mod tests {
         assert!((two.slot.icon.w - one.slot.icon.w * 2.0).abs() < 0.01);
         let (panel, l) = level(1.0);
         assert!(l.text.bottom() <= panel.bottom() + EPS);
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 3: dynamic volume/brightness integration
+    // ------------------------------------------------------------------
+
+    use crate::icon_provider::{IconFailure, IconProvider, IconRequest};
+    use crate::level::{LevelContent, MuteState};
+    use crate::renderer::content::Content;
+    use crate::renderer::Renderer;
+    use cairo::{Format, ImageSurface};
+    use std::collections::VecDeque;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Recorded {
+        Volume { level: u8, muted: bool },
+        Brightness { level: u8 },
+        Other,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Solid(f64, f64, f64),
+        None,
+    }
+
+    struct LevelMock {
+        replies: VecDeque<Reply>,
+        default: Reply,
+        calls: usize,
+        last_request: Option<Recorded>,
+        last_size: Option<(u32, u32)>,
+    }
+
+    impl LevelMock {
+        fn solid(r: f64, g: f64, b: f64) -> Self {
+            Self {
+                replies: VecDeque::new(),
+                default: Reply::Solid(r, g, b),
+                calls: 0,
+                last_request: None,
+                last_size: None,
+            }
+        }
+
+        fn none() -> Self {
+            Self {
+                replies: VecDeque::new(),
+                default: Reply::None,
+                calls: 0,
+                last_request: None,
+                last_size: None,
+            }
+        }
+
+        fn sequence(replies: impl IntoIterator<Item = Reply>) -> Self {
+            Self {
+                replies: replies.into_iter().collect(),
+                default: Reply::None,
+                calls: 0,
+                last_request: None,
+                last_size: None,
+            }
+        }
+    }
+
+    impl IconProvider for LevelMock {
+        fn provide(
+            &mut self,
+            request: IconRequest<'_>,
+            width: u32,
+            height: u32,
+        ) -> Option<ImageSurface> {
+            self.calls += 1;
+            self.last_size = Some((width, height));
+            self.last_request = Some(match request {
+                IconRequest::Volume { level, muted } => Recorded::Volume { level, muted },
+                IconRequest::Brightness { level } => Recorded::Brightness { level },
+                _ => Recorded::Other,
+            });
+            match self.replies.pop_front().unwrap_or(self.default) {
+                Reply::Solid(r, g, b) => Some(solid_surface(width, height, r, g, b)),
+                Reply::None => None,
+            }
+        }
+
+        fn last_failure(&self) -> Option<&IconFailure> {
+            None
+        }
+    }
+
+    fn solid_surface(width: u32, height: u32, r: f64, g: f64, b: f64) -> ImageSurface {
+        let surface = ImageSurface::create(Format::ARgb32, width as i32, height as i32).unwrap();
+        let cr = Context::new(&surface).unwrap();
+        cr.set_operator(cairo::Operator::Source);
+        cr.set_source_rgba(r, g, b, 1.0);
+        cr.paint().unwrap();
+        surface
+    }
+
+    fn render_level(
+        provider: &mut dyn IconProvider,
+        config: Config,
+        content: LevelContent,
+        scale: u32,
+    ) -> (ImageSurface, LevelLayout) {
+        let (width, height) = (config.level.width, config.level.height);
+        let mut renderer = Renderer::new(config.clone());
+        let frame = renderer
+            .build_frame_with_icons(&Content::Level(content), width, height, scale, provider)
+            .expect("level frame");
+        let ui_scale = UiScale::new(scale as f64);
+        let panel = compute_panel_rect(width, height, ui_scale, false);
+        let layout = compute_level_layout(&config.level, panel, ui_scale);
+        (frame, layout)
+    }
+
+    fn volume(percent: u8, mute: MuteState) -> LevelContent {
+        LevelContent::new(LevelKind::Volume, percent).with_mute(mute)
+    }
+
+    fn brightness(percent: u8) -> LevelContent {
+        LevelContent::new(LevelKind::Brightness, percent)
+    }
+
+    fn frame_pixels(frame: &ImageSurface) -> Vec<u8> {
+        let mut copy = Vec::new();
+        frame
+            .with_data(|data| copy.extend_from_slice(data))
+            .unwrap();
+        copy
+    }
+
+    fn color_matches(pixel: [u8; 4], target: [u8; 3], tolerance: i32) -> bool {
+        pixel[3] > 128
+            && (i32::from(pixel[0]) - i32::from(target[0])).abs() <= tolerance
+            && (i32::from(pixel[1]) - i32::from(target[1])).abs() <= tolerance
+            && (i32::from(pixel[2]) - i32::from(target[2])).abs() <= tolerance
+    }
+
+    fn count_color(frame: &ImageSurface, rect: Rect, target: [u8; 3], tolerance: i32) -> usize {
+        let stride = frame.stride() as usize;
+        let width = frame.width() as usize;
+        let height = frame.height() as usize;
+        let mut count = 0;
+        frame
+            .with_data(|data| {
+                for y in y_bounds(rect, height) {
+                    for x in x_bounds(rect, width) {
+                        let offset = y * stride + x * 4;
+                        let pixel = [
+                            data[offset + 2],
+                            data[offset + 1],
+                            data[offset],
+                            data[offset + 3],
+                        ];
+                        if color_matches(pixel, target, tolerance) {
+                            count += 1;
+                        }
+                    }
+                }
+            })
+            .unwrap();
+        count
+    }
+
+    fn count_not_color(frame: &ImageSurface, rect: Rect, background: [u8; 3]) -> usize {
+        let stride = frame.stride() as usize;
+        let width = frame.width() as usize;
+        let height = frame.height() as usize;
+        let mut count = 0;
+        frame
+            .with_data(|data| {
+                for y in y_bounds(rect, height) {
+                    for x in x_bounds(rect, width) {
+                        let offset = y * stride + x * 4;
+                        let alpha = data[offset + 3];
+                        let pixel = [data[offset + 2], data[offset + 1], data[offset]];
+                        let differs = (0..3).any(|channel| {
+                            (i32::from(pixel[channel]) - i32::from(background[channel])).abs() > 16
+                        });
+                        if alpha > 128 && differs {
+                            count += 1;
+                        }
+                    }
+                }
+            })
+            .unwrap();
+        count
+    }
+
+    fn x_bounds(rect: Rect, width: usize) -> std::ops::Range<usize> {
+        let start = rect.x.max(0.0) as usize;
+        let end = ((rect.x + rect.w).min(width as f64)).max(0.0) as usize;
+        start.min(width)..end.min(width)
+    }
+
+    fn y_bounds(rect: Rect, height: usize) -> std::ops::Range<usize> {
+        let start = rect.y.max(0.0) as usize;
+        let end = ((rect.y + rect.h).min(height as f64)).max(0.0) as usize;
+        start.min(height)..end.min(height)
+    }
+
+    const GREEN: [u8; 3] = [0, 255, 0];
+    const RED: [u8; 3] = [255, 0, 0];
+    const FOREGROUND: [u8; 3] = [230, 232, 239];
+    const WARM: [u8; 3] = [255, 212, 121];
+    const BACKGROUND: [u8; 3] = [32, 35, 43];
+
+    #[test]
+    fn e01_volume_dynamic_surface_is_drawn() {
+        let mut provider = LevelMock::solid(0.0, 1.0, 0.0);
+        let (frame, layout) = render_level(
+            &mut provider,
+            Config::default(),
+            volume(50, MuteState::Unmuted),
+            1,
+        );
+        assert!(
+            count_color(&frame, layout.slot.icon, GREEN, 40) > 0,
+            "dynamic volume icon must be visible"
+        );
+    }
+
+    #[test]
+    fn e02_volume_request_carries_level_and_mute() {
+        for (level, mute, expected) in [
+            (
+                0,
+                MuteState::Unmuted,
+                Recorded::Volume {
+                    level: 0,
+                    muted: false,
+                },
+            ),
+            (
+                0,
+                MuteState::Muted,
+                Recorded::Volume {
+                    level: 0,
+                    muted: true,
+                },
+            ),
+            (
+                73,
+                MuteState::Muted,
+                Recorded::Volume {
+                    level: 73,
+                    muted: true,
+                },
+            ),
+            (
+                100,
+                MuteState::Unmuted,
+                Recorded::Volume {
+                    level: 100,
+                    muted: false,
+                },
+            ),
+        ] {
+            let mut provider = LevelMock::none();
+            render_level(&mut provider, Config::default(), volume(level, mute), 1);
+            assert_eq!(provider.last_request, Some(expected));
+        }
+    }
+
+    #[test]
+    fn e03_brightness_request_carries_level() {
+        for level in [0, 40, 100] {
+            let mut provider = LevelMock::none();
+            render_level(&mut provider, Config::default(), brightness(level), 1);
+            assert_eq!(provider.last_request, Some(Recorded::Brightness { level }));
+        }
+    }
+
+    #[test]
+    fn e04_brightness_dynamic_surface_is_drawn() {
+        let mut provider = LevelMock::solid(0.0, 1.0, 0.0);
+        let (frame, layout) = render_level(&mut provider, Config::default(), brightness(70), 1);
+        assert!(count_color(&frame, layout.slot.icon, GREEN, 40) > 0);
+    }
+
+    #[test]
+    fn e05_volume_fallback_draws_the_builtin_speaker() {
+        let mut provider = LevelMock::none();
+        let (frame, layout) = render_level(
+            &mut provider,
+            Config::default(),
+            volume(50, MuteState::Unmuted),
+            1,
+        );
+        assert!(
+            count_color(&frame, layout.slot.icon, FOREGROUND, 20) > 0,
+            "built-in speaker must be visible after icon failure"
+        );
+    }
+
+    #[test]
+    fn e06_zero_volume_unmuted_fallback_has_no_mute_cross() {
+        let mut provider = LevelMock::none();
+        let (frame, layout) = render_level(
+            &mut provider,
+            Config::default(),
+            volume(0, MuteState::Unmuted),
+            1,
+        );
+        assert!(count_color(&frame, layout.slot.icon, FOREGROUND, 20) > 0);
+    }
+
+    #[test]
+    fn e07_zero_volume_muted_fallback_adds_the_mute_cross() {
+        let mut provider = LevelMock::none();
+        let (unmuted_frame, layout) = render_level(
+            &mut provider,
+            Config::default(),
+            volume(0, MuteState::Unmuted),
+            1,
+        );
+        let (muted_frame, _) = render_level(
+            &mut provider,
+            Config::default(),
+            volume(0, MuteState::Muted),
+            1,
+        );
+        let unmuted = count_color(&unmuted_frame, layout.slot.icon, FOREGROUND, 20);
+        let muted = count_color(&muted_frame, layout.slot.icon, FOREGROUND, 20);
+        assert!(
+            muted > unmuted,
+            "muted zero volume must draw an explicit cross ({muted} vs {unmuted})"
+        );
+    }
+
+    #[test]
+    fn e08_nonzero_muted_fallback_differs_from_unmuted() {
+        let mut provider = LevelMock::none();
+        let (unmuted, _) = render_level(
+            &mut provider,
+            Config::default(),
+            volume(50, MuteState::Unmuted),
+            1,
+        );
+        let (muted, _) = render_level(
+            &mut provider,
+            Config::default(),
+            volume(50, MuteState::Muted),
+            1,
+        );
+        assert_ne!(frame_pixels(&unmuted), frame_pixels(&muted));
+    }
+
+    #[test]
+    fn e09_brightness_fallback_keeps_the_warm_tint() {
+        let mut provider = LevelMock::none();
+        let (frame, layout) = render_level(&mut provider, Config::default(), brightness(100), 1);
+        assert!(
+            count_color(&frame, layout.slot.icon, WARM, 24) > 0,
+            "brightness fallback must retain the warm tint"
+        );
+    }
+
+    #[test]
+    fn e10_dim_brightness_fallback_uses_the_foreground_color() {
+        let mut provider = LevelMock::none();
+        let (frame, layout) = render_level(&mut provider, Config::default(), brightness(20), 1);
+        assert!(count_color(&frame, layout.slot.icon, FOREGROUND, 20) > 0);
+    }
+
+    #[test]
+    fn e11_percentage_label_remains_visible() {
+        let mut provider = LevelMock::none();
+        let (frame, layout) = render_level(
+            &mut provider,
+            Config::default(),
+            volume(42, MuteState::Muted),
+            1,
+        );
+        assert!(
+            count_not_color(&frame, layout.text, BACKGROUND) > 0,
+            "percentage text must remain visible after icon failure"
+        );
+    }
+
+    #[test]
+    fn e12_each_level_frame_requests_once() {
+        let mut volume_provider = LevelMock::solid(0.0, 1.0, 0.0);
+        render_level(
+            &mut volume_provider,
+            Config::default(),
+            volume(30, MuteState::Unmuted),
+            1,
+        );
+        assert_eq!(volume_provider.calls, 1);
+
+        let mut brightness_provider = LevelMock::solid(0.0, 1.0, 0.0);
+        render_level(
+            &mut brightness_provider,
+            Config::default(),
+            brightness(30),
+            1,
+        );
+        assert_eq!(brightness_provider.calls, 1);
+    }
+
+    #[test]
+    fn e13_requests_device_pixels_at_hidpi_scale() {
+        let mut one = LevelMock::none();
+        let mut two = LevelMock::none();
+        render_level(
+            &mut one,
+            Config::default(),
+            volume(50, MuteState::Unmuted),
+            1,
+        );
+        render_level(
+            &mut two,
+            Config::default(),
+            volume(50, MuteState::Unmuted),
+            2,
+        );
+        let (w1, h1) = one.last_size.expect("scale 1 request");
+        let (w2, h2) = two.last_size.expect("scale 2 request");
+        assert_eq!((w2, h2), (w1 * 2, h1 * 2));
+    }
+
+    #[test]
+    fn e14_failure_recovers_on_the_next_frame() {
+        let mut provider = LevelMock::sequence([Reply::None, Reply::Solid(1.0, 0.0, 0.0)]);
+        let (first, first_layout) = render_level(
+            &mut provider,
+            Config::default(),
+            volume(0, MuteState::Muted),
+            1,
+        );
+        assert!(count_color(&first, first_layout.slot.icon, FOREGROUND, 20) > 0);
+
+        let (second, second_layout) = render_level(
+            &mut provider,
+            Config::default(),
+            volume(80, MuteState::Unmuted),
+            1,
+        );
+        assert!(count_color(&second, second_layout.slot.icon, RED, 40) > 0);
+    }
+
+    #[test]
+    fn e15_muted_fallback_respects_the_disabled_mute_mark() {
+        let mut provider = LevelMock::none();
+        let mut plain = Config::default();
+        plain.level.volume_show_mute_mark = false;
+        let (without_frame, layout) =
+            render_level(&mut provider, plain, volume(0, MuteState::Muted), 1);
+        let (with_frame, _) = render_level(
+            &mut provider,
+            Config::default(),
+            volume(0, MuteState::Muted),
+            1,
+        );
+        let without = count_color(&without_frame, layout.slot.icon, FOREGROUND, 20);
+        let with = count_color(&with_frame, layout.slot.icon, FOREGROUND, 20);
+        assert!(
+            with > without,
+            "the mute mark must remain configurable ({with} vs {without})"
+        );
     }
 }

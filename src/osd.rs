@@ -23,7 +23,7 @@ use log::{debug, info, warn};
 use crate::animation::{Animation, FRAME_INTERVAL};
 use crate::config::{AnimationKind, Config, Horizontal, Monitor, Vertical};
 use crate::icon_provider::IconProvider;
-use crate::icons::KeyboardIconProvider;
+use crate::icons::SystemIconProvider;
 use crate::ipc::Server;
 use crate::renderer::content::Content;
 use crate::renderer::{self, RenderError, Renderer};
@@ -98,18 +98,16 @@ fn next_revision(current: u64, changed: bool) -> u64 {
 ///
 /// The visual result is always the normal fallback chain; this only decides how
 /// loudly the underlying diagnostic is surfaced.
-fn icon_provider_for(content: &Content, config: &Config) -> KeyboardIconProvider {
-    match KeyboardIconProvider::from_config(config) {
+fn icon_provider_for(content: &Content, config: &Config) -> SystemIconProvider {
+    match SystemIconProvider::from_config(config) {
         Ok(icons) => icons,
         Err(error) => {
-            if content.as_keyboard().is_some() {
-                warn!(
-                    "dynamic keyboard icons unavailable: {error}; using configured/built-in icon"
-                );
+            if content.as_keyboard().is_some() || content.as_level().is_some() {
+                warn!("dynamic icons unavailable: {error}; using configured/built-in icon");
             } else {
-                debug!("dynamic keyboard icons unavailable: {error}");
+                debug!("dynamic icons unavailable: {error}");
             }
-            KeyboardIconProvider::disabled()
+            SystemIconProvider::disabled()
         }
     }
 }
@@ -167,7 +165,7 @@ pub struct Osd {
     renderer: Renderer,
     content: Content,
     content_revision: u64,
-    icons: KeyboardIconProvider,
+    icons: SystemIconProvider,
 
     compositor: wl_compositor::WlCompositor,
     shm: wl_shm::WlShm,
@@ -1205,14 +1203,14 @@ mod tests {
         pixels
     }
 
-    fn real_provider() -> Option<KeyboardIconProvider> {
+    fn real_provider() -> Option<SystemIconProvider> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../icons/theos-default");
         if !path.join("manifest.json").is_file() {
             return None;
         }
         IconService::with_theme_path(&path)
             .ok()
-            .map(KeyboardIconProvider::from_service)
+            .map(SystemIconProvider::from_service)
     }
 
     #[test]
@@ -1436,5 +1434,233 @@ mod tests {
                 .any(|byte| *byte != 0),
             "fallback frame must not be blank"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 3: volume/brightness equality, revision, frame, raster cache
+    // ------------------------------------------------------------------
+
+    use crate::level::{LevelContent, MuteState};
+
+    fn lvl(kind: LevelKind, percent: u8, mute: MuteState) -> Content {
+        Content::Level(LevelContent::new(kind, percent).with_mute(mute))
+    }
+
+    #[test]
+    fn f01_mute_only_change_differs_in_content() {
+        let unmuted = lvl(LevelKind::Volume, 50, MuteState::Unmuted);
+        let muted = lvl(LevelKind::Volume, 50, MuteState::Muted);
+        assert_ne!(unmuted, muted);
+    }
+
+    #[test]
+    fn f02_mute_only_change_bumps_the_revision() {
+        let unmuted = lvl(LevelKind::Volume, 50, MuteState::Unmuted);
+        let muted = lvl(LevelKind::Volume, 50, MuteState::Muted);
+        assert_eq!(next_revision(1, unmuted != muted), 2);
+    }
+
+    #[test]
+    fn f03_identical_volume_state_does_not_bump() {
+        let a = lvl(LevelKind::Volume, 50, MuteState::Muted);
+        let b = lvl(LevelKind::Volume, 50, MuteState::Muted);
+        assert_eq!(a, b);
+        assert_eq!(next_revision(1, a != b), 1);
+    }
+
+    #[test]
+    fn f04_zero_volume_mute_transition_bumps_the_revision() {
+        let unmuted = lvl(LevelKind::Volume, 0, MuteState::Unmuted);
+        let muted = lvl(LevelKind::Volume, 0, MuteState::Muted);
+        assert!(unmuted != muted);
+        assert_eq!(next_revision(1, unmuted != muted), 2);
+    }
+
+    #[test]
+    fn f05_volume_level_change_bumps_the_revision() {
+        let a = lvl(LevelKind::Volume, 40, MuteState::Unmuted);
+        let b = lvl(LevelKind::Volume, 70, MuteState::Unmuted);
+        assert_eq!(next_revision(1, a != b), 2);
+    }
+
+    #[test]
+    fn f06_brightness_level_change_bumps_the_revision() {
+        let a = lvl(LevelKind::Brightness, 40, MuteState::Unmuted);
+        let b = lvl(LevelKind::Brightness, 70, MuteState::Unmuted);
+        assert_eq!(next_revision(1, a != b), 2);
+    }
+
+    #[test]
+    fn f07_volume_to_brightness_bumps_the_revision() {
+        let a = lvl(LevelKind::Volume, 40, MuteState::Unmuted);
+        let b = lvl(LevelKind::Brightness, 40, MuteState::Unmuted);
+        assert_eq!(next_revision(1, a != b), 2);
+    }
+
+    #[test]
+    fn f08_mute_change_invalidates_the_frame_cache() {
+        assert!(!cache(220, 220, 1, 1).matches(220, 220, 1, 2));
+    }
+
+    #[test]
+    fn f09_size_and_scale_still_invalidate_the_frame_cache() {
+        assert!(!cache(220, 220, 1, 1).matches(240, 220, 1, 1));
+        assert!(!cache(220, 220, 1, 1).matches(220, 240, 1, 1));
+        assert!(!cache(220, 220, 1, 1).matches(220, 220, 2, 1));
+    }
+
+    #[test]
+    fn f10_identical_parameters_still_reuse_the_frame_cache() {
+        assert!(cache(220, 220, 1, 3).matches(220, 220, 1, 3));
+    }
+
+    #[test]
+    fn f11_volume_raster_survives_frame_invalidation() {
+        let Some(mut icons) = real_provider() else {
+            eprintln!("skipping: default collection not present");
+            return;
+        };
+        let mut renderer = Renderer::new(Config::default());
+        let mut frame: Option<FrameCache> = None;
+
+        let a = lvl(LevelKind::Volume, 20, MuteState::Unmuted);
+        let b = lvl(LevelKind::Volume, 60, MuteState::Unmuted);
+
+        ensure_cached_frame(&mut frame, &mut renderer, &a, 220, 220, 1, 1, &mut icons).unwrap();
+        let first = frame_pixels(&frame.as_ref().unwrap().surface);
+        ensure_cached_frame(&mut frame, &mut renderer, &b, 220, 220, 1, 2, &mut icons).unwrap();
+        let second = frame_pixels(&frame.as_ref().unwrap().surface);
+        assert_ne!(first, second, "volume change must alter the frame");
+
+        ensure_cached_frame(&mut frame, &mut renderer, &a, 220, 220, 1, 3, &mut icons).unwrap();
+        assert_eq!(icons.request_count(), 3);
+        assert!(
+            icons.last_raster_cache_hit(),
+            "returning to a volume state must reuse its raster"
+        );
+        assert_eq!(frame_pixels(&frame.as_ref().unwrap().surface), first);
+    }
+
+    #[test]
+    fn f12_brightness_raster_survives_frame_invalidation() {
+        let Some(mut icons) = real_provider() else {
+            eprintln!("skipping: default collection not present");
+            return;
+        };
+        let mut renderer = Renderer::new(Config::default());
+        let mut frame: Option<FrameCache> = None;
+
+        let a = lvl(LevelKind::Brightness, 20, MuteState::Unmuted);
+        let b = lvl(LevelKind::Brightness, 80, MuteState::Unmuted);
+
+        ensure_cached_frame(&mut frame, &mut renderer, &a, 220, 220, 1, 1, &mut icons).unwrap();
+        let first = frame_pixels(&frame.as_ref().unwrap().surface);
+        ensure_cached_frame(&mut frame, &mut renderer, &b, 220, 220, 1, 2, &mut icons).unwrap();
+        assert_ne!(first, frame_pixels(&frame.as_ref().unwrap().surface));
+
+        ensure_cached_frame(&mut frame, &mut renderer, &a, 220, 220, 1, 3, &mut icons).unwrap();
+        assert_eq!(icons.request_count(), 3);
+        assert!(icons.last_raster_cache_hit());
+        assert_eq!(frame_pixels(&frame.as_ref().unwrap().surface), first);
+    }
+
+    #[test]
+    fn f13_mute_change_never_reuses_a_stale_frame() {
+        let Some(mut icons) = real_provider() else {
+            eprintln!("skipping: default collection not present");
+            return;
+        };
+        let mut renderer = Renderer::new(Config::default());
+        let mut frame: Option<FrameCache> = None;
+
+        let unmuted = lvl(LevelKind::Volume, 0, MuteState::Unmuted);
+        let muted = lvl(LevelKind::Volume, 0, MuteState::Muted);
+
+        ensure_cached_frame(
+            &mut frame,
+            &mut renderer,
+            &unmuted,
+            220,
+            220,
+            1,
+            1,
+            &mut icons,
+        )
+        .unwrap();
+        let before = frame_pixels(&frame.as_ref().unwrap().surface);
+        ensure_cached_frame(
+            &mut frame,
+            &mut renderer,
+            &muted,
+            220,
+            220,
+            1,
+            2,
+            &mut icons,
+        )
+        .unwrap();
+        let after = frame_pixels(&frame.as_ref().unwrap().surface);
+        assert_ne!(before, after, "mute must not reuse the unmuted frame");
+    }
+
+    #[test]
+    fn f14_fallback_to_dynamic_rebuilds_the_frame() {
+        struct Toggle {
+            failed: bool,
+        }
+        impl IconProvider for Toggle {
+            fn provide(
+                &mut self,
+                _request: crate::icon_provider::IconRequest<'_>,
+                width: u32,
+                height: u32,
+            ) -> Option<ImageSurface> {
+                if !self.failed {
+                    self.failed = true;
+                    return None;
+                }
+                let surface =
+                    ImageSurface::create(Format::ARgb32, width as i32, height as i32).unwrap();
+                let cr = cairo::Context::new(&surface).unwrap();
+                cr.set_source_rgba(1.0, 0.0, 0.0, 1.0);
+                cr.paint().unwrap();
+                Some(surface)
+            }
+
+            fn last_failure(&self) -> Option<&crate::icon_provider::IconFailure> {
+                None
+            }
+        }
+
+        let mut renderer = Renderer::new(Config::default());
+        let mut frame: Option<FrameCache> = None;
+        let mut icons = Toggle { failed: false };
+        let content = lvl(LevelKind::Volume, 50, MuteState::Unmuted);
+
+        ensure_cached_frame(
+            &mut frame,
+            &mut renderer,
+            &content,
+            220,
+            220,
+            1,
+            1,
+            &mut icons,
+        )
+        .unwrap();
+        let fallback = frame_pixels(&frame.as_ref().unwrap().surface);
+        ensure_cached_frame(
+            &mut frame,
+            &mut renderer,
+            &content,
+            220,
+            220,
+            1,
+            2,
+            &mut icons,
+        )
+        .unwrap();
+        let dynamic = frame_pixels(&frame.as_ref().unwrap().surface);
+        assert_ne!(fallback, dynamic);
     }
 }

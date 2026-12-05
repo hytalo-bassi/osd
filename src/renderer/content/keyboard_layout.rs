@@ -9,14 +9,15 @@ use cairo::Context;
 use pango::Alignment;
 
 use crate::config::{Config, Geometry};
+use crate::icon_provider::IconRequest;
 use crate::keyboard_layout::Content as KeyboardContent;
 use crate::renderer::{
-    clip_icon_container, draw_icon_container, draw_text, rounded_rect, Align, ColorExt,
-    IconContainerStyle, IconSlot, Insets, PanelStyle, Rect, RenderError, Renderer, Stack,
+    clip_icon_container, draw_icon_container, draw_surface_fitted, draw_text, rounded_rect, Align,
+    ColorExt, IconContainerStyle, IconSlot, Insets, PanelStyle, Rect, RenderError, Renderer, Stack,
     StackItem, TextBlock, TextLine, TextStyle, UiScale, MIN_CONTAINER_SIZE,
 };
 
-use super::RenderableContent;
+use super::{RenderContext, RenderableContent};
 
 /// Width kept free for the text column when the icon container has to shrink,
 /// in logical pixels.
@@ -131,6 +132,7 @@ impl RenderableContent for KeyboardContent {
         cr: &Context,
         panel: Rect,
         scale: UiScale,
+        context: &mut RenderContext<'_>,
     ) -> Result<(), RenderError> {
         let layout = compute_keyboard_layout(&renderer.config().geometry, panel, scale);
         let radius = scale.apply(renderer.config().geometry.radius);
@@ -143,7 +145,26 @@ impl RenderableContent for KeyboardContent {
         draw_icon_container(cr, layout.slot, style)?;
         clip_icon_container(cr, layout.slot)?;
 
-        if !renderer.icon_mut().draw(cr, layout.slot.icon)? {
+        // Dynamic icon first, then the configured static icon, then the
+        // built-in glyph. Every step preserves the text column and panel.
+        let width = layout.slot.icon.w.round().max(1.0) as u32;
+        let height = layout.slot.icon.h.round().max(1.0) as u32;
+        let dynamic = context.icons.provide(
+            IconRequest::KeyboardLayout {
+                layout: &self.acronym,
+            },
+            width,
+            height,
+        );
+
+        let mut drawn = match dynamic {
+            Some(surface) => draw_surface_fitted(cr, &surface, layout.slot.icon)?,
+            None => false,
+        };
+        if !drawn {
+            drawn = renderer.icon_mut().draw(cr, layout.slot.icon)?;
+        }
+        if !drawn {
             let config = renderer.config();
             draw_builtin_keyboard(
                 cr,
@@ -290,5 +311,369 @@ mod tests {
         assert!(l.text.w > 0.0);
         assert!(l.slot.icon.w > 0.0);
         assert!(l.slot.container.bottom() <= panel.bottom() + 0.01);
+    }
+
+    // ------------------------------------------------------------------
+    // Dynamic keyboard icon integration
+    // ------------------------------------------------------------------
+
+    use crate::icon_provider::{IconFailure, IconProvider, IconRequest};
+    use crate::level::LevelKind;
+    use crate::renderer::content::Content;
+    use crate::renderer::Renderer;
+    use cairo::{Format, ImageSurface};
+    use std::collections::VecDeque;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Solid(f64, f64, f64),
+        None,
+    }
+
+    struct MockProvider {
+        replies: VecDeque<Reply>,
+        default: Reply,
+        calls: usize,
+        request: Option<(String, u32, u32)>,
+    }
+
+    impl MockProvider {
+        fn solid(r: f64, g: f64, b: f64) -> Self {
+            Self {
+                replies: VecDeque::new(),
+                default: Reply::Solid(r, g, b),
+                calls: 0,
+                request: None,
+            }
+        }
+
+        fn none() -> Self {
+            Self {
+                replies: VecDeque::new(),
+                default: Reply::None,
+                calls: 0,
+                request: None,
+            }
+        }
+
+        fn sequence(replies: impl IntoIterator<Item = Reply>) -> Self {
+            Self {
+                replies: replies.into_iter().collect(),
+                default: Reply::None,
+                calls: 0,
+                request: None,
+            }
+        }
+    }
+
+    impl IconProvider for MockProvider {
+        fn provide(
+            &mut self,
+            request: IconRequest<'_>,
+            width: u32,
+            height: u32,
+        ) -> Option<ImageSurface> {
+            self.calls += 1;
+            let IconRequest::KeyboardLayout { layout } = request else {
+                return None;
+            };
+            self.request = Some((layout.to_owned(), width, height));
+
+            match self.replies.pop_front().unwrap_or(self.default) {
+                Reply::Solid(r, g, b) => Some(solid_surface(width, height, r, g, b)),
+                Reply::None => None,
+            }
+        }
+
+        fn last_failure(&self) -> Option<&IconFailure> {
+            None
+        }
+    }
+
+    fn solid_surface(width: u32, height: u32, r: f64, g: f64, b: f64) -> ImageSurface {
+        let surface = ImageSurface::create(Format::ARgb32, width as i32, height as i32).unwrap();
+        let cr = Context::new(&surface).unwrap();
+        cr.set_operator(cairo::Operator::Source);
+        cr.set_source_rgba(r, g, b, 1.0);
+        cr.paint().unwrap();
+        surface
+    }
+
+    fn render_keyboard(
+        provider: &mut dyn IconProvider,
+        config: Config,
+        content: &KeyboardContent,
+        scale: u32,
+    ) -> (ImageSurface, KeyboardLayout) {
+        let (width, height) = (config.geometry.width, config.geometry.height);
+        let mut renderer = Renderer::new(config.clone());
+        let frame = renderer
+            .build_frame_with_icons(
+                &Content::Keyboard(content.clone()),
+                width,
+                height,
+                scale,
+                provider,
+            )
+            .expect("keyboard frame");
+
+        let ui_scale = UiScale::new(scale as f64);
+        let panel = compute_panel_rect(width, height, ui_scale, false);
+        let layout = compute_keyboard_layout(&config.geometry, panel, ui_scale);
+        (frame, layout)
+    }
+
+    fn color_matches(pixel: [u8; 4], target: [u8; 3], tolerance: i32) -> bool {
+        pixel[3] > 128
+            && (i32::from(pixel[0]) - i32::from(target[0])).abs() <= tolerance
+            && (i32::from(pixel[1]) - i32::from(target[1])).abs() <= tolerance
+            && (i32::from(pixel[2]) - i32::from(target[2])).abs() <= tolerance
+    }
+
+    fn count_color(frame: &ImageSurface, rect: Rect, target: [u8; 3], tolerance: i32) -> usize {
+        let stride = frame.stride() as usize;
+        let width = frame.width() as usize;
+        let height = frame.height() as usize;
+        let mut count = 0;
+        frame
+            .with_data(|data| {
+                for y in y_bounds(rect, height) {
+                    for x in x_bounds(rect, width) {
+                        let offset = y * stride + x * 4;
+                        // ARGB32 is stored as B, G, R, A on little-endian.
+                        let pixel = [
+                            data[offset + 2],
+                            data[offset + 1],
+                            data[offset],
+                            data[offset + 3],
+                        ];
+                        if color_matches(pixel, target, tolerance) {
+                            count += 1;
+                        }
+                    }
+                }
+            })
+            .unwrap();
+        count
+    }
+
+    fn count_not_color(frame: &ImageSurface, rect: Rect, background: [u8; 3]) -> usize {
+        let stride = frame.stride() as usize;
+        let width = frame.width() as usize;
+        let height = frame.height() as usize;
+        let mut count = 0;
+        frame
+            .with_data(|data| {
+                for y in y_bounds(rect, height) {
+                    for x in x_bounds(rect, width) {
+                        let offset = y * stride + x * 4;
+                        let alpha = data[offset + 3];
+                        let pixel = [data[offset + 2], data[offset + 1], data[offset]];
+                        let differs = (0..3).any(|channel| {
+                            (i32::from(pixel[channel]) - i32::from(background[channel])).abs() > 16
+                        });
+                        if alpha > 128 && differs {
+                            count += 1;
+                        }
+                    }
+                }
+            })
+            .unwrap();
+        count
+    }
+
+    fn x_bounds(rect: Rect, width: usize) -> std::ops::Range<usize> {
+        let start = rect.x.max(0.0) as usize;
+        let end = ((rect.x + rect.w).min(width as f64)).max(0.0) as usize;
+        start.min(width)..end.min(width)
+    }
+
+    fn y_bounds(rect: Rect, height: usize) -> std::ops::Range<usize> {
+        let start = rect.y.max(0.0) as usize;
+        let end = ((rect.y + rect.h).min(height as f64)).max(0.0) as usize;
+        start.min(height)..end.min(height)
+    }
+
+    struct TempSvg(PathBuf);
+
+    impl Drop for TempSvg {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn green_static_icon() -> TempSvg {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "osd-kb-static-{}-{}.svg",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(
+            &path,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">
+                <rect width="10" height="10" fill="#00FF00"/>
+            </svg>"##,
+        )
+        .unwrap();
+        TempSvg(path)
+    }
+
+    fn keyboard_content(acronym: &str, name: &str) -> KeyboardContent {
+        KeyboardContent::new(acronym, name).unwrap()
+    }
+
+    const GREEN: [u8; 3] = [0, 255, 0];
+    const RED: [u8; 3] = [255, 0, 0];
+    const PRIMARY: [u8; 3] = [137, 180, 250];
+    const BACKGROUND: [u8; 3] = [32, 35, 43];
+
+    #[test]
+    fn c01_dynamic_surface_is_drawn() {
+        let content = keyboard_content("BR", "Brasil");
+        let mut provider = MockProvider::solid(0.0, 1.0, 0.0);
+        let (frame, layout) = render_keyboard(&mut provider, Config::default(), &content, 1);
+        assert!(
+            count_color(&frame, layout.slot.icon, GREEN, 40) > 0,
+            "dynamic icon must be visible"
+        );
+    }
+
+    #[test]
+    fn c02_requests_acronym_at_the_device_icon_size() {
+        let content = keyboard_content("BR", "Brasil");
+        let mut provider = MockProvider::solid(0.0, 1.0, 0.0);
+        let (_frame, layout) = render_keyboard(&mut provider, Config::default(), &content, 1);
+        let (layout_text, width, height) = provider.request.clone().expect("request");
+        assert_eq!(layout_text, "BR");
+        assert_eq!(width, layout.slot.icon.w.round() as u32);
+        assert_eq!(height, layout.slot.icon.h.round() as u32);
+    }
+
+    #[test]
+    fn c03_requests_device_pixels_at_hidpi_scale() {
+        let content = keyboard_content("BR", "Brasil");
+        let mut one = MockProvider::solid(0.0, 1.0, 0.0);
+        let mut two = MockProvider::solid(0.0, 1.0, 0.0);
+        render_keyboard(&mut one, Config::default(), &content, 1);
+        render_keyboard(&mut two, Config::default(), &content, 2);
+        let (_, w1, _) = one.request.expect("scale 1");
+        let (_, w2, _) = two.request.expect("scale 2");
+        assert_eq!(w2, w1 * 2);
+    }
+
+    #[test]
+    fn c04_requests_once_per_frame() {
+        let content = keyboard_content("BR", "Brasil");
+        let mut provider = MockProvider::solid(0.0, 1.0, 0.0);
+        render_keyboard(&mut provider, Config::default(), &content, 1);
+        assert_eq!(provider.calls, 1);
+    }
+
+    #[test]
+    fn c05_unavailable_surface_uses_the_builtin_glyph() {
+        let content = keyboard_content("BR", "Brasil");
+        let mut provider = MockProvider::none();
+        let (frame, layout) = render_keyboard(&mut provider, Config::default(), &content, 1);
+        assert!(
+            count_color(&frame, layout.slot.icon, PRIMARY, 30) > 0,
+            "built-in keyboard keys must be visible"
+        );
+    }
+
+    #[test]
+    fn c06_fallback_keeps_the_text_label() {
+        let content = keyboard_content("BR", "Brasil");
+        let mut provider = MockProvider::none();
+        let (frame, layout) = render_keyboard(&mut provider, Config::default(), &content, 1);
+        assert!(
+            count_not_color(&frame, layout.text, BACKGROUND) > 0,
+            "text must remain visible after icon failure"
+        );
+    }
+
+    #[test]
+    fn c07_configured_static_icon_is_the_second_choice() {
+        let mut config = Config::default();
+        let icon = green_static_icon();
+        config.icon.path = Some(icon.0.clone());
+        let content = keyboard_content("BR", "Brasil");
+        let mut provider = MockProvider::none();
+        let (frame, layout) = render_keyboard(&mut provider, config, &content, 1);
+        assert!(
+            count_color(&frame, layout.slot.icon, GREEN, 40) > 0,
+            "configured static icon must be drawn when dynamic icons fail"
+        );
+    }
+
+    #[test]
+    fn c08_dynamic_icon_takes_precedence_over_the_static_icon() {
+        let mut config = Config::default();
+        let icon = green_static_icon();
+        config.icon.path = Some(icon.0.clone());
+        let content = keyboard_content("BR", "Brasil");
+        let mut provider = MockProvider::solid(1.0, 0.0, 0.0);
+        let (frame, layout) = render_keyboard(&mut provider, config, &content, 1);
+        assert!(count_color(&frame, layout.slot.icon, RED, 40) > 0);
+        assert_eq!(count_color(&frame, layout.slot.icon, GREEN, 40), 0);
+    }
+
+    #[test]
+    fn c09_level_content_requests_its_own_semantic_icon() {
+        let mut provider = MockProvider::solid(0.0, 1.0, 0.0);
+        let mut renderer = Renderer::new(Config::default());
+        renderer
+            .build_frame_with_icons(
+                &Content::level(LevelKind::Volume, 50),
+                220,
+                220,
+                1,
+                &mut provider,
+            )
+            .unwrap();
+        // Phase 3 made levels dynamic: exactly one request per frame. The
+        // keyboard-only mock returns None, so the built-in glyph still renders.
+        assert_eq!(provider.calls, 1);
+    }
+
+    #[test]
+    fn c10_each_frame_requests_again() {
+        let content = keyboard_content("BR", "Brasil");
+        let mut provider = MockProvider::solid(0.0, 1.0, 0.0);
+        render_keyboard(&mut provider, Config::default(), &content, 1);
+        render_keyboard(&mut provider, Config::default(), &content, 1);
+        assert_eq!(provider.calls, 2);
+    }
+
+    #[test]
+    fn c11_unrepresentable_layout_falls_back() {
+        let content = keyboard_content("ABCDEFGHI", "Long layout");
+        let mut provider = MockProvider::none();
+        let (frame, layout) = render_keyboard(&mut provider, Config::default(), &content, 1);
+        assert!(count_color(&frame, layout.slot.icon, PRIMARY, 30) > 0);
+        assert!(count_not_color(&frame, layout.text, BACKGROUND) > 0);
+    }
+
+    #[test]
+    fn c12_recovers_from_failure() {
+        let mut provider = MockProvider::sequence([Reply::None, Reply::Solid(1.0, 0.0, 0.0)]);
+
+        let long = keyboard_content("ABCDEFGHI", "Long layout");
+        let (first, first_layout) = render_keyboard(&mut provider, Config::default(), &long, 1);
+        assert!(count_color(&first, first_layout.slot.icon, PRIMARY, 30) > 0);
+
+        let short = keyboard_content("BR", "Brasil");
+        let (second, second_layout) = render_keyboard(&mut provider, Config::default(), &short, 1);
+        assert!(count_color(&second, second_layout.slot.icon, RED, 40) > 0);
+    }
+
+    #[test]
+    fn c14_label_remains_visible_with_a_dynamic_icon() {
+        let content = keyboard_content("BR", "Brasil");
+        let mut provider = MockProvider::solid(0.0, 1.0, 0.0);
+        let (frame, layout) = render_keyboard(&mut provider, Config::default(), &content, 1);
+        assert!(count_not_color(&frame, layout.text, BACKGROUND) > 0);
     }
 }
