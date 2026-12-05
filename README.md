@@ -137,18 +137,6 @@ Mod+Space {
     spawn "osd" "keyboard-layout" "BR" "Português (Brasil)"
 }
 ```
-*(Or use a small wrapper script like `examples/niri-layout-osd.sh` if your compositor manages multiple layouts dynamically).*
-
-**Audio & Brightness Keys:**
-```kdl
-XF86AudioRaiseVolume  { spawn-sh "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+; ~/.local/bin/niri-volume-osd" }
-XF86AudioLowerVolume  { spawn-sh "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-; ~/.local/bin/niri-volume-osd" }
-XF86MonBrightnessUp   { spawn-sh "brightnessctl set +5%; ~/.local/bin/niri-brightness-osd" }
-XF86MonBrightnessDown { spawn-sh "brightnessctl set 5%-; ~/.local/bin/niri-brightness-osd" }
-```
-*(Helper scripts for querying live mixer/brightness values are provided in the `examples/` directory).*
-
----
 
 ## Security & Reliability
 
