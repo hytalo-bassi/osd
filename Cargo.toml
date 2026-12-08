@@ -26,9 +26,6 @@ thiserror = "2"
 # load fonts; enabled services resolve only the families an SVG references,
 # lazily on first render.
 resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
-# Session-wide `config.ui` tokens. Only the connection/runtime layer is
-# needed: the OSD makes one raw method call instead of using proxies.
-zbus = { version = "=6.5.0", default-features = false, features = ["default-rt"] }
 
 [profile.release]
 opt-level = "z"

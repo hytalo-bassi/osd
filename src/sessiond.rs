@@ -4,38 +4,17 @@
 //! transient, so it reads the namespace once when it becomes the OSD server
 //! rather than keeping a watcher alive for the overlay's short lifetime.
 //!
-//! A missing daemon, an absent namespace or an unset token is not an error:
-//! the caller falls back to the YAML colour layer and then the built-in
-//! defaults. A daemon that accepts the call but does not answer within
-//! [`FETCH_TIMEOUT`] is also treated as unavailable so the overlay can never
-//! be blocked indefinitely.
+//! Reads directly from `$XDG_RUNTIME_DIR/sessiond/snapshot-config.json` without
+//! initializing D-Bus or zbus. If the file is missing or unreadable, the caller
+//! falls back to the YAML colour layer and then the built-in defaults.
 
-use std::collections::BTreeMap;
-use std::sync::mpsc;
-use std::time::Duration;
+use std::env;
+use std::fs;
+use std::path::PathBuf;
 
-use zbus::OwnedVariant;
-
-/// Well-known service name from the session protocol.
-const SERVICE_NAME: &str = "org.theos.Session1";
-/// Manager object path from the session protocol.
-const OBJECT_PATH: &str = "/org/theos/Session1/Manager";
-/// Manager interface from the session protocol.
-const MANAGER_INTERFACE: &str = "org.theos.Session1.Manager";
-/// Namespace that carries session-wide UI tokens.
-const UI_NAMESPACE: &str = "config.ui";
-/// Upper bound on how long the OSD may wait for sessiond at startup.
-///
-/// The first layout notification after login may trigger D-Bus activation, so
-/// this is intentionally larger than a warm round trip while still keeping a
-/// broken daemon from delaying the overlay noticeably.
-const FETCH_TIMEOUT: Duration = Duration::from_millis(500);
+use serde::Deserialize;
 
 /// Optional session-wide colour tokens.
-///
-/// `None` means "not set" (the daemon serves an empty string for unset
-/// tokens). Values are passed through unchanged; colour parsing and fallback
-/// happen in [`crate::config`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UiTokens {
     pub accent: Option<String>,
@@ -45,105 +24,86 @@ pub struct UiTokens {
     pub border: Option<String>,
 }
 
-/// Reads `config.ui` from sessiond, bounded by [`FETCH_TIMEOUT`].
-///
-/// The D-Bus call runs on a helper thread because zbus is asynchronous while
-/// the OSD's renderer is synchronous. A timed-out helper is detached; the OSD
-/// process exits after the notification, so it cannot accumulate.
+#[derive(Deserialize)]
+struct SnapshotFile {
+    #[serde(default)]
+    config: serde_json::Value,
+}
+
+/// Reads `config.ui` tokens from the RAM configuration snapshot file.
 pub fn fetch() -> Result<UiTokens, String> {
-    let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = sender.send(zbus::block_on(query()));
-    });
-    match receiver.recv_timeout(FETCH_TIMEOUT) {
-        Ok(result) => result,
-        Err(_) => Err(format!(
-            "sessiond did not answer within {} ms",
-            FETCH_TIMEOUT.as_millis()
-        )),
+    let runtime_dir = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| "XDG_RUNTIME_DIR is not set or empty".to_string())?;
+    if !runtime_dir.is_absolute() {
+        return Err("XDG_RUNTIME_DIR is not absolute".to_string());
     }
-}
-
-async fn query() -> Result<UiTokens, String> {
-    let connection = zbus::Connection::session()
-        .await
-        .map_err(|error| format!("cannot connect to the session bus: {error}"))?;
-    let reply = connection
-        .call_method(
-            Some(SERVICE_NAME),
-            OBJECT_PATH,
-            Some(MANAGER_INTERFACE),
-            "GetSnapshot",
-            &(vec![UI_NAMESPACE.to_string()],),
-        )
-        .await
-        .map_err(|error| format!("GetSnapshot({UI_NAMESPACE}) failed: {error}"))?;
-    let (_instance_id, _revision, _namespace_revisions, data): (
-        String,
-        u64,
-        BTreeMap<String, u64>,
-        BTreeMap<String, OwnedVariant>,
-    ) = reply
-        .body()
-        .deserialize()
-        .map_err(|error| format!("cannot decode the {UI_NAMESPACE} snapshot: {error}"))?;
-    Ok(tokens_from_map(&data))
-}
-
-fn tokens_from_map(data: &BTreeMap<String, OwnedVariant>) -> UiTokens {
-    UiTokens {
-        accent: token(data, "config.ui.accent"),
-        foreground: token(data, "config.ui.foreground"),
-        muted: token(data, "config.ui.muted"),
-        background: token(data, "config.ui.background"),
-        border: token(data, "config.ui.border"),
+    let path = runtime_dir.join("sessiond/snapshot-config.json");
+    let bytes = fs::read(&path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if bytes.len() > 1024 * 1024 {
+        return Err("snapshot file exceeds 1 MiB limit".to_string());
     }
+    let file: SnapshotFile = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("invalid snapshot JSON: {error}"))?;
+    let Some(obj) = file.config.as_object() else {
+        return Err("snapshot config is not a JSON object".to_string());
+    };
+
+    Ok(UiTokens {
+        accent: json_token(obj, "config.ui.accent"),
+        foreground: json_token(obj, "config.ui.foreground"),
+        muted: json_token(obj, "config.ui.muted"),
+        background: json_token(obj, "config.ui.background"),
+        border: json_token(obj, "config.ui.border"),
+    })
 }
 
-fn token(data: &BTreeMap<String, OwnedVariant>, path: &str) -> Option<String> {
-    let variant = data.get(path)?;
-    let value = <&str>::try_from(variant).ok()?;
+fn json_token(obj: &serde_json::Map<String, serde_json::Value>, path: &str) -> Option<String> {
+    let value = obj.get(path)?.as_str()?;
     (!value.is_empty()).then(|| value.to_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zbus::Str;
-
-    fn map(entries: &[(&str, &str)]) -> BTreeMap<String, OwnedVariant> {
-        entries
-            .iter()
-            .map(|(path, value)| ((*path).to_string(), OwnedVariant::from(Str::from(*value))))
-            .collect()
-    }
 
     #[test]
-    fn reads_tokens_by_full_path() {
-        let tokens = tokens_from_map(&map(&[
-            ("config.ui.accent", "#8BC7A0"),
-            ("config.ui.foreground", "#E8E8E8"),
-            ("config.ui.muted", "#A6ADC8"),
-            ("config.ui.background", "#101010"),
-            ("config.ui.border", "#333333"),
-        ]));
+    fn parses_ui_tokens_from_json_map() {
+        let json = serde_json::json!({
+            "format_version": 1,
+            "revision": 1,
+            "instance_id": "test",
+            "config": {
+                "config.ui.accent": "#8BC7A0",
+                "config.ui.foreground": "#E8E8E8",
+                "config.ui.muted": "",
+                "config.ui.border": "#333333"
+            }
+        });
+        let bytes = serde_json::to_vec(&json).unwrap();
+        let tmp = env::temp_dir().join(format!("osd-test-runtime-{}", std::process::id()));
+        let sessiond_dir = tmp.join("sessiond");
+        fs::create_dir_all(&sessiond_dir).unwrap();
+        fs::write(sessiond_dir.join("snapshot-config.json"), bytes).unwrap();
+
+        let old = env::var_os("XDG_RUNTIME_DIR");
+        env::set_var("XDG_RUNTIME_DIR", &tmp);
+        let result = fetch();
+        if let Some(val) = old {
+            env::set_var("XDG_RUNTIME_DIR", val);
+        } else {
+            env::remove_var("XDG_RUNTIME_DIR");
+        }
+
+        let tokens = result.expect("fetches successfully");
         assert_eq!(tokens.accent.as_deref(), Some("#8BC7A0"));
         assert_eq!(tokens.foreground.as_deref(), Some("#E8E8E8"));
-        assert_eq!(tokens.muted.as_deref(), Some("#A6ADC8"));
-        assert_eq!(tokens.background.as_deref(), Some("#101010"));
-        assert_eq!(tokens.border.as_deref(), Some("#333333"));
-    }
-
-    #[test]
-    fn absent_and_empty_tokens_are_unset() {
-        let tokens = tokens_from_map(&map(&[
-            ("config.ui.accent", ""),
-            ("config.ui.foreground", "#E8E8E8"),
-        ]));
-        assert_eq!(tokens.accent, None);
         assert_eq!(tokens.muted, None);
         assert_eq!(tokens.background, None);
-        assert_eq!(tokens.border, None);
-        assert_eq!(tokens.foreground.as_deref(), Some("#E8E8E8"));
+        assert_eq!(tokens.border.as_deref(), Some("#333333"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
