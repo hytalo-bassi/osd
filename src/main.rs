@@ -90,16 +90,17 @@ fn run(
         Delivery::Server(server) => {
             // Only the process that owns the surface needs colours. Reading
             // sessiond here keeps the common update path free of D-Bus calls.
-            let ui = match sessiond::fetch() {
-                Ok(tokens) => tokens,
+            let snapshot = match sessiond::fetch() {
+                Ok(snapshot) => snapshot,
                 Err(error) => {
                     warn!(
                         "session-wide UI tokens unavailable ({error}); \
                          using the configuration file and defaults"
                     );
-                    sessiond::UiTokens::default()
+                    sessiond::Snapshot::default()
                 }
             };
+            let ui: sessiond::UiTokens = (&snapshot).into();
             let (config, warnings) = config::load_with_ui(&config_path, &home, &ui);
             for warning in warnings {
                 warn!("{warning}");

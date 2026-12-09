@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::sessiond::UiTokens;
+use crate::sessiond::{Snapshot, UiTokens};
 
 pub const DEFAULT_FILENAME: &str = "config.yaml";
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
