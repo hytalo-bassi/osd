@@ -26,6 +26,9 @@ typography:
   full_name_weight: 400
 
 icon:
+  # Rendered icon edge in logical pixels: 16 -> 16x16, 24 -> 24x24, etc.
+  # Level OSDs use this unless `level.icon_size` overrides it.
+  size: 42
   # Optional PNG or SVG. Empty or "none" uses the built-in keyboard glyph.
   # A leading ~ is expanded against $HOME.
   path: ""
@@ -66,14 +69,15 @@ timer:
 # inherits the session-wide `config.ui.accent` exactly like `colors.primary`
 # above, so an unchanged value follows the global accent.
 level:
-  width: 220
-  height: 220
+  width: 280           # clamp(240, 18vw, 380) guideline; static default here
+  height: 220          # validation bound; rendered height follows content
   padding: 20
   radius: 28
   icon_container_size: 120
-  icon_size: 84
+  # icon_size: 24      # optional level-only override of icon.size
   slider:
-    width: 150
+    # The horizontal layout fills the space left after the icon and gap.
+    # Tune the total panel with `level.width`.
     height: 6
     radius: 3
     gap: 16             # gap between icon and slider
@@ -82,7 +86,7 @@ level:
   text:
     size: 16
     weight: 600
-    gap: 10             # gap between slider and percent text
+    gap: 10             # base gap before the percent caption (75% applied)
   brightness:
     warm: "#FFD479"     # sun tint the icon lerps toward at 100%
   volume_show_mute_mark: true   # draw a small × at 0%

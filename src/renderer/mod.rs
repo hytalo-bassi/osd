@@ -267,34 +267,47 @@ mod tests {
 
     #[test]
     fn level_percent_text_region_is_not_blank() {
-        // Render a level frame and confirm the bottom (text) band contains
-        // pixels that differ from the panel background, i.e. the percent text
-        // is actually drawn and visible.
+        // Render a level frame and confirm the caption band below the slider
+        // contains pixels that differ from the panel background, i.e. the
+        // percentage text is actually drawn and visible.
         let cfg = Config::default();
-        let mut renderer = Renderer::new(cfg);
-        let mut frame = renderer
-            .build_frame(&Content::level(LevelKind::Volume, 73), 220, 220, 1)
-            .unwrap();
-        let panel = compute_panel_rect(220, 220, UiScale::new(1.0), false);
-        let layout = compute_level_layout(&Config::default().level, panel, UiScale::new(1.0));
+        let content = Content::level(LevelKind::Volume, 73);
+        let (width, height) = content.surface_size(&cfg);
+        let mut renderer = Renderer::new(cfg.clone());
+        let mut frame = renderer.build_frame(&content, width, height, 1).unwrap();
+        let scale = UiScale::new(1.0);
+        let panel = compute_panel_rect(width, height, scale, false);
+        let layout = compute_level_layout(&cfg, 73, panel, scale);
         let stride = frame.stride() as usize;
         let data = frame.data().unwrap().to_vec();
-        let bg = Config::default().colors.background;
+        let bg = cfg.colors.background;
+        let x0 = layout.text.x.floor() as usize;
+        let x1 = (layout.text.x + layout.text.w).ceil() as usize;
         let y0 = layout.text.y.floor() as usize;
-        let y1 = (layout.text.y + layout.text.h + 2.0).ceil() as usize;
+        let y1 = (layout.text.y + layout.text.h).ceil() as usize;
         let mut fg_pixels = 0;
+        let mut foreground_pixels = 0;
+        let fg = cfg.colors.foreground;
         for y in y0..y1.min(frame.height() as usize) {
-            for x in 0..frame.width() as usize {
+            for x in x0..x1.min(frame.width() as usize) {
                 let o = y * stride + x * 4;
                 let (b, g, r, a) = (data[o], data[o + 1], data[o + 2], data[o + 3]);
                 if a > 0 && (r != bg.r || g != bg.g || b != bg.b) {
                     fg_pixels += 1;
                 }
+                if a > 0 && r.abs_diff(fg.r) <= 8 && g.abs_diff(fg.g) <= 8 && b.abs_diff(fg.b) <= 8
+                {
+                    foreground_pixels += 1;
+                }
             }
         }
         assert!(
             fg_pixels > 0,
-            "percent text band must contain visible (non-background) pixels"
+            "percent caption band must contain visible (non-background) pixels"
+        );
+        assert!(
+            foreground_pixels > 0,
+            "percent caption must be drawn in the configured foreground colour"
         );
     }
 

@@ -21,6 +21,7 @@ use crate::config::Config;
 
 pub(crate) mod keyboard_layout;
 pub(crate) mod level_layout;
+pub(crate) mod components;
 
 pub use crate::keyboard_layout::Content as KeyboardContent;
 

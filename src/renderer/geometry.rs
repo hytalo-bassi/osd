@@ -158,6 +158,7 @@ impl IconSlot {
 
 /// Main axis along which a [`Stack`] distributes items.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum Axis {
     Horizontal,
     Vertical,
@@ -241,6 +242,7 @@ impl Stack {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn vertical() -> Self {
         Self {
             axis: Axis::Vertical,
@@ -249,12 +251,14 @@ impl Stack {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn with_align(mut self, align: Align) -> Self {
         self.align = align;
         self
     }
 
     /// Sets an absolute lower bound for the main-axis origin.
+    #[allow(dead_code)]
     pub(crate) fn with_min_start(mut self, start: f64) -> Self {
         self.min_start = Some(start);
         self

@@ -1158,11 +1158,14 @@ mod tests {
             Osd::size_for(&config, &kb),
             (config.geometry.width, config.geometry.height)
         );
-        // Level uses the square level geometry (the bug: it was 300x90).
+        // Level width is configured, but its height is content-driven now.
         let lv = Content::level(crate::level::LevelKind::Brightness, 40);
-        assert_eq!(
-            Osd::size_for(&config, &lv),
-            (config.level.width, config.level.height)
+        let (level_w, level_h) = Osd::size_for(&config, &lv);
+        assert_eq!(level_w, config.level.width);
+        assert!(
+            level_h < config.level.height,
+            "level surface height {level_h} must be smaller than the configured square {}",
+            config.level.height
         );
         assert_ne!(
             Osd::size_for(&config, &kb),

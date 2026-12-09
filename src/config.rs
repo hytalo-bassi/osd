@@ -27,6 +27,13 @@ pub enum AnimationKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Material {
+    Blur,
+    Transparent,
+    Solid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Horizontal {
     Left,
     Center,
@@ -67,6 +74,9 @@ pub struct Typography {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Icon {
+    /// Rendered icon edge length, in logical pixels, used by the level OSD
+    /// unless `level.icon_size` overrides it. Typical values: 16, 24, 32, 42.
+    pub size: i32,
     /// Optional single custom PNG/SVG icon (legacy path).
     pub path: Option<PathBuf>,
     /// Optional DIP collection name; `None` means `theos-default`.
@@ -108,6 +118,8 @@ pub struct Timer {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LevelSlider {
+    /// Legacy preferred width. The horizontal level layout fills the space
+    /// remaining after the icon and gap; use `LevelConfig::width` to size it.
     pub width: i32,
     pub height: i32,
     pub radius: i32,
@@ -153,6 +165,7 @@ pub struct Config {
     pub animation: Animation,
     pub timer: Timer,
     pub level: LevelConfig,
+    pub material: Material,
 }
 
 impl Default for Config {
@@ -174,6 +187,7 @@ impl Default for Config {
                 full_name_weight: 400,
             },
             icon: Icon {
+                size: 42,
                 path: None,
                 theme: None,
                 theme_path: None,
@@ -200,12 +214,12 @@ impl Default for Config {
             },
             timer: Timer { duration_ms: 1200 },
             level: LevelConfig {
-                width: 220,
+                width: 280,
                 height: 220,
                 padding: 20,
                 radius: 28,
                 icon_container_size: 120,
-                icon_size: 84,
+                icon_size: 42,
                 slider: LevelSlider {
                     width: 150,
                     height: 6,
@@ -224,6 +238,7 @@ impl Default for Config {
                 },
                 volume_show_mute_mark: true,
             },
+            material: Material::Solid,
         }
     }
 }
@@ -242,6 +257,7 @@ struct RawConfig {
     animation: Option<RawAnimation>,
     timer: Option<RawTimer>,
     level: Option<RawLevel>,
+    material: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -268,6 +284,7 @@ struct RawTypography {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct RawIcon {
+    size: Option<i64>,
     path: Option<String>,
     theme: Option<String>,
     theme_path: Option<String>,
@@ -532,7 +549,16 @@ fn resolve(raw: RawConfig, home: &Path, ui: &UiTokens) -> (Config, Vec<String>) 
     };
 
     let raw_icon = raw.icon.unwrap_or_default();
+    let icon_size = int_in_range(
+        raw_icon.size,
+        defaults.icon.size,
+        4,
+        512,
+        "icon.size",
+        &mut warnings,
+    );
     let icon = Icon {
+        size: icon_size,
         path: raw_icon
             .path
             .as_deref()
@@ -700,9 +726,16 @@ fn resolve(raw: RawConfig, home: &Path, ui: &UiTokens) -> (Config, Vec<String>) 
         raw_level,
         &Config::default(),
         global_accent,
+        icon.size,
         home,
         &mut warnings,
     );
+
+    let material = raw
+        .material
+        .as_deref()
+        .map(|v| parse_material(v, &mut warnings))
+        .unwrap_or(defaults.material);
 
     (
         Config {
@@ -716,6 +749,7 @@ fn resolve(raw: RawConfig, home: &Path, ui: &UiTokens) -> (Config, Vec<String>) 
                 duration_ms: timer_ms,
             },
             level,
+            material,
         },
         warnings,
     )
@@ -729,6 +763,7 @@ fn resolve_level(
     raw: RawLevel,
     defaults: &Config,
     global_accent: Option<Color>,
+    default_icon_size: i32,
     _home: &Path,
     warnings: &mut Vec<String>,
 ) -> LevelConfig {
@@ -762,7 +797,7 @@ fn resolve_level(
     );
     let icon_size = int_in_range(
         raw.icon_size,
-        d.icon_size.min(icon_container_size),
+        default_icon_size.min(icon_container_size),
         4,
         icon_container_size,
         "level.icon_size",
@@ -1061,6 +1096,18 @@ fn parse_animation(value: &str, warnings: &mut Vec<String>) -> AnimationKind {
         other => {
             warnings.push(format!("animation.kind: `{other}` is invalid; using fade"));
             AnimationKind::Fade
+        }
+    }
+}
+
+fn parse_material(value: &str, warnings: &mut Vec<String>) -> Material {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "blur" => Material::Blur,
+        "transparent" => Material::Transparent,
+        "solid" => Material::Solid,
+        other => {
+            warnings.push(format!("material: `{other}` is invalid; using solid"));
+            Material::Solid
         }
     }
 }
@@ -1534,6 +1581,30 @@ timer:
             parse_with_tokens("level:\n  slider:\n    fill: \"#FF9900\"\n", &tokens());
         assert_eq!(cfg.level.slider.fill, Color::parse("#FF9900").unwrap());
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn icon_size_sets_the_level_icon_default() {
+        let (cfg, warnings) = parse("icon:\n  size: 24\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.icon.size, 24);
+        assert_eq!(cfg.level.icon_size, 24);
+    }
+
+    #[test]
+    fn level_icon_size_overrides_global_icon_size() {
+        let (cfg, warnings) = parse("icon:\n  size: 24\nlevel:\n  icon_size: 32\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.icon.size, 24);
+        assert_eq!(cfg.level.icon_size, 32);
+    }
+
+    #[test]
+    fn global_icon_size_is_clamped() {
+        let (cfg, warnings) = parse("icon:\n  size: 9999\n");
+        assert!(!warnings.is_empty());
+        assert_eq!(cfg.icon.size, 512);
+        assert_eq!(cfg.level.icon_size, cfg.level.icon_container_size.min(512));
     }
 
     #[test]
