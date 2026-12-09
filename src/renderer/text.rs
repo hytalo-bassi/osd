@@ -9,9 +9,9 @@ use std::borrow::Cow;
 use cairo::Context;
 use pango::{Alignment, EllipsizeMode, FontDescription, Layout as PangoLayout, Weight};
 
-use crate::config::Color;
+use crate::config::{Color, Material};
 
-use super::geometry::{Align, Rect};
+use super::geometry::{Align, Rect, UiScale};
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -22,6 +22,12 @@ const MIN_LAYOUT_WIDTH: i32 = 1;
 
 /// Negative Pango layout height means unlimited height.
 const UNBOUNDED_LAYOUT_HEIGHT: i32 = -1;
+
+/// Alpha of the legibility shadow drawn under text on translucent materials.
+const TEXT_SHADOW_ALPHA: f64 = 0.35;
+
+/// Shadow offset in logical pixels, converted through [`UiScale`].
+const TEXT_SHADOW_OFFSET: f64 = 1.0;
 
 // ---------------------------------------------------------------------------
 // Text descriptions
@@ -216,6 +222,44 @@ pub(crate) fn draw_text(cr: &Context, draw: &TextDraw<'_>) {
 
     pangocairo::functions::update_layout(cr, &layout);
     pangocairo::functions::show_layout(cr, &layout);
+}
+
+/// Draws text with a material-appropriate legibility treatment.
+///
+/// Solid panels need no help; translucent and simulated materials get a
+/// subtle dark offset pass underneath the glyphs.
+pub(crate) fn draw_text_for_material(
+    cr: &Context,
+    draw: &TextDraw<'_>,
+    material: Material,
+    scale: UiScale,
+) {
+    if material != Material::Solid {
+        draw_text_shadow(cr, draw, scale.apply(TEXT_SHADOW_OFFSET));
+    }
+    draw_text(cr, draw);
+}
+
+fn draw_text_shadow(cr: &Context, draw: &TextDraw<'_>, offset: f64) {
+    let shadow = TextDraw {
+        text: draw.text.clone(),
+        x: draw.x + offset,
+        y: draw.y + offset,
+        params: TextParams {
+            font: draw.params.font,
+            size: draw.params.size,
+            weight: draw.params.weight,
+            color: Color {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: (TEXT_SHADOW_ALPHA * 255.0).round() as u8,
+            },
+            width: draw.params.width,
+            alignment: draw.params.alignment,
+        },
+    };
+    draw_text(cr, &shadow);
 }
 
 // ---------------------------------------------------------------------------

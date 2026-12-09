@@ -10,8 +10,8 @@ use crate::config::{Config, LevelConfig, LevelSlider};
 use crate::icon_provider::IconRequest;
 use crate::level::{LevelContent, LevelKind};
 use crate::renderer::{
-    draw_surface_fitted, draw_text, rounded_rect, Align, ColorExt, Insets, PanelStyle, Rect,
-    RenderError, Renderer, TextBlock, TextLine, TextStyle, UiScale,
+    draw_surface_fitted, rounded_rect, Align, ColorExt, Insets, PanelStyle, Rect, RenderError,
+    Renderer, TextBlock, TextLine, TextStyle, UiScale,
 };
 
 use super::{RenderContext, RenderableContent};
@@ -209,7 +209,7 @@ impl RenderableContent for LevelContent {
         let config = renderer.config();
         let layout = compute_level_layout(config, self.percent, panel, scale);
         let radius = scale.apply(config.level.radius);
-        renderer.draw_panel(cr, panel, radius, PanelStyle::flush(scale))?;
+        renderer.draw_panel(cr, panel, radius, PanelStyle::flush(scale), scale)?;
 
         // Dynamic icon first; procedural fallback if unavailable.
         let width = layout.slot.icon.w.round().max(1.0) as u32;
@@ -255,7 +255,7 @@ impl RenderableContent for LevelContent {
 
         let block = caption_block(config, self.percent, scale);
         for draw in block.layout(cr, layout.text) {
-            draw_text(cr, &draw);
+            renderer.draw_text(cr, &draw, scale);
         }
 
         Ok(())

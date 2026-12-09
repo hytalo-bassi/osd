@@ -16,23 +16,74 @@ use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_output, wl_region, wl_registry, wl_shm, wl_shm_pool, wl_surface,
 };
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_protocols::ext::background_effect::v1::client::{
+    ext_background_effect_manager_v1, ext_background_effect_surface_v1,
+};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 use log::{debug, info, warn};
 
 use crate::animation::{Animation, FRAME_INTERVAL};
-use crate::config::{AnimationKind, Config, Horizontal, Monitor, Vertical};
+use crate::config::{AnimationKind, Config, Horizontal, Material, Monitor, Vertical};
 use crate::icon_provider::IconProvider;
 use crate::icons::SystemIconProvider;
 use crate::ipc::Server;
 use crate::renderer::content::Content;
-use crate::renderer::{self, RenderError, Renderer};
+use crate::renderer::{self, Rect, RenderError, Renderer};
 use crate::wayland::{self as wl, BufferMapping};
 
 const LAYER_NAMESPACE: &str = "osd";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
 const CONTENT_COALESCE: Duration = Duration::from_millis(16);
 const INITIAL_CONTENT_REVISION: u64 = 1;
+
+/// Diagnostic switches, read once from the environment. Remove when done.
+#[derive(Default)]
+struct DebugFlags {
+    /// OSD_DUMP=1: log corner alpha, panel/surface geometry, write frame PNGs.
+    dump: bool,
+    /// OSD_NO_EFFECT=1: never request ext_background_effect.
+    no_effect: bool,
+    /// OSD_NO_OPAQUE=1: never set the opaque region.
+    no_opaque: bool,
+    last_dump: Option<u64>,
+}
+
+impl DebugFlags {
+    fn from_env() -> Self {
+        let on = |k: &str| std::env::var(k).map(|v| v == "1").unwrap_or(false);
+        Self {
+            dump: on("OSD_DUMP"),
+            no_effect: on("OSD_NO_EFFECT"),
+            no_opaque: on("OSD_NO_OPAQUE"),
+            last_dump: None,
+        }
+    }
+}
+
+/// OSD_NAMESPACE overrides the layer namespace, to test compositor layer rules.
+fn layer_namespace() -> String {
+    std::env::var("OSD_NAMESPACE").unwrap_or_else(|_| LAYER_NAMESPACE.to_owned())
+}
+
+/// Describes corner/center pixels of a premultiplied ARGB32 (little-endian) buffer.
+fn probe_buffer(data: &[u8], stride: usize, w: usize, h: usize) -> String {
+    let at = |name: &str, x: usize, y: usize| -> String {
+        let i = y * stride + x * 4;
+        match data.get(i..i + 4) {
+            Some(p) => format!("{name}({x},{y}) a={:02x} rgb={:02x}{:02x}{:02x}", p[3], p[2], p[1], p[0]),
+            None => format!("{name}({x},{y}) out-of-range"),
+        }
+    };
+    [
+        at("TL", 0, 0),
+        at("TR", w.saturating_sub(1), 0),
+        at("BL", 0, h.saturating_sub(1)),
+        at("BR", w.saturating_sub(1), h.saturating_sub(1)),
+        at("C", w / 2, h / 2),
+    ]
+    .join(" | ")
+}
 
 #[derive(Debug, Error)]
 pub enum OsdError {
@@ -85,6 +136,46 @@ impl FrameCache {
     }
 }
 
+/// Whether the compositor should blur the backdrop for this material.
+fn wants_backdrop_blur(material: Material, compositor_supports_blur: bool) -> bool {
+    matches!(material, Material::Blur | Material::Glass) && compositor_supports_blur
+}
+
+/// Horizontal spans approximating a rounded rectangle in surface-local
+/// coordinates.
+///
+/// `wl_region` is rectangular, so compositor blur would leak into the panel's
+/// corners unless the effect shape is described as a stack of one-pixel strips.
+fn rounded_region_spans(panel: Rect, radius: f64) -> Vec<(i32, i32, i32, i32)> {
+    if panel.w <= 0.0 || panel.h <= 0.0 {
+        return Vec::new();
+    }
+    let radius = radius.max(0.0).min(panel.w / 2.0).min(panel.h / 2.0);
+    let top = panel.y.round() as i32;
+    let bottom = (panel.y + panel.h).round() as i32;
+    let mut spans = Vec::new();
+
+    for y in top..bottom {
+        let relative = (f64::from(y) + 0.5) - panel.y;
+        let inset = if relative < radius {
+            let dy = radius - relative;
+            radius - (radius * radius - dy * dy).max(0.0).sqrt()
+        } else if relative > panel.h - radius {
+            let dy = relative - (panel.h - radius);
+            radius - (radius * radius - dy * dy).max(0.0).sqrt()
+        } else {
+            0.0
+        };
+        let left = (panel.x + inset).floor() as i32;
+        let right = (panel.x + panel.w - inset).ceil() as i32;
+        if right > left {
+            spans.push((left, y, right - left, 1));
+        }
+    }
+
+    spans
+}
+
 /// Advances the content revision only when visible content changed.
 fn next_revision(current: u64, changed: bool) -> u64 {
     if changed {
@@ -134,6 +225,13 @@ fn ensure_cached_frame(
     };
     if needs_rebuild {
         let surface = renderer.build_frame_with_icons(content, width, height, scale, icons)?;
+
+        #[cfg(debug_assertions)]
+        {
+            surface.flush();
+            let _ = surface.write_to_png(&mut std::fs::File::create("/tmp/osd-frame.png").unwrap());
+        }
+
         *cache = Some(FrameCache {
             surface,
             width,
@@ -174,6 +272,10 @@ pub struct Osd {
 
     surface: Option<wl_surface::WlSurface>,
     layer: Option<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1>,
+    background_effect: Option<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1>,
+    background_effect_surface:
+        Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
+    background_blur_supported: bool,
     configured: bool,
     surface_size: (i32, i32),
     requested_size: (i32, i32),
@@ -204,6 +306,7 @@ pub struct Osd {
     exit: bool,
     exit_immediately: bool,
     started: Instant,
+    debug: DebugFlags,
 }
 
 impl Osd {
@@ -221,6 +324,7 @@ impl Osd {
         compositor: wl_compositor::WlCompositor,
         shm: wl_shm::WlShm,
         layer_shell: zwlr_layer_shell_v1::ZwlrLayerShellV1,
+        background_effect: Option<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1>,
         outputs: Vec<OutputInfo>,
         started: Instant,
     ) -> Result<Self, OsdError> {
@@ -238,6 +342,9 @@ impl Osd {
             qh,
             surface: None,
             layer: None,
+            background_effect,
+            background_effect_surface: None,
+            background_blur_supported: false,
             configured: false,
             surface_size: requested_size,
             requested_size,
@@ -264,6 +371,7 @@ impl Osd {
             exit: false,
             exit_immediately: false,
             started,
+            debug: DebugFlags::from_env(),
         })
     }
 
@@ -298,16 +406,52 @@ impl Osd {
         if self.scale > 1 && surface.version() >= 3 {
             surface.set_buffer_scale(self.scale);
         }
+        
         // Never accept pointer input: the OSD is purely informational.
-        let region = self.compositor.create_region(&self.qh, ());
-        surface.set_input_region(Some(&region));
-        region.destroy();
+        let empty_region = self.compositor.create_region(&self.qh, ());
+        surface.set_input_region(Some(&empty_region));
+        empty_region.destroy();
+
+        // Tell the compositor which parts of the surface are opaque for proper
+        // compositing. For solid materials this is the entire panel; for
+        // translucent materials we set no opaque region (fully transparent).
+        if self.config.material == Material::Solid  && !self.debug.no_opaque {
+            let opaque_region = self.compositor.create_region(&self.qh, ());
+            let panel = renderer::compute_panel_rect(
+                self.requested_size.0,
+                self.requested_size.1,
+                renderer::UiScale::new(1.0),
+                self.config.colors.shadow.is_some(),
+            );
+            if self.debug.dump {
+                let p = renderer::compute_panel_rect(
+                    self.requested_size.0, self.requested_size.1,
+                    renderer::UiScale::new(1.0), self.config.colors.shadow.is_some(),
+                );
+                info!(
+                    "DBG surface={}x{} panel=({:.1},{:.1} {:.1}x{:.1}) shadow_some={} material={:?} blur_supported={}",
+                    self.requested_size.0, self.requested_size.1, p.x, p.y, p.w, p.h,
+                    self.config.colors.shadow.is_some(), self.config.material,
+                    self.background_blur_supported,
+                );
+            }
+            let radius = if self.content.as_level().is_some() {
+                f64::from(self.config.level.radius)
+            } else {
+                f64::from(self.config.geometry.radius)
+            };
+            for (x, y, w, h) in rounded_region_spans(panel, radius) {
+                opaque_region.add(x, y, w, h);
+            }
+            surface.set_opaque_region(Some(&opaque_region));
+            opaque_region.destroy();
+        }
 
         let layer = self.layer_shell.get_layer_surface(
             &surface,
             self.chosen_output.as_ref(),
             zwlr_layer_shell_v1::Layer::Overlay,
-            LAYER_NAMESPACE.to_owned(),
+            layer_namespace(),
             &self.qh,
             (),
         );
@@ -320,6 +464,52 @@ impl Osd {
         layer.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
         let (top, right, bottom, left) = self.margins(1.0);
         layer.set_margin(top, right, bottom, left);
+
+        info!(
+            "blur: material={:?} manager_present={} capability_blur={}",
+            self.config.material,
+            self.background_effect.is_some(),
+            self.background_blur_supported
+        );
+        // Request real backdrop blur when the compositor advertises it. The
+        // renderer still applies a translucent tint so the material remains
+        // legible on compositors without this staging protocol.
+        if !self.debug.no_effect
+            && wants_backdrop_blur(self.config.material, self.background_blur_supported) {
+            if let Some(manager) = &self.background_effect {
+                let effect = manager.get_background_effect(&surface, &self.qh, ());
+                let region = self.compositor.create_region(&self.qh, ());
+                let panel = renderer::compute_panel_rect(
+                    self.requested_size.0,
+                    self.requested_size.1,
+                    renderer::UiScale::new(1.0),
+                    self.config.colors.shadow.is_some(),
+                );
+                let radius = if self.content.as_level().is_some() {
+                    f64::from(self.config.level.radius)
+                } else {
+                    f64::from(self.config.geometry.radius)
+                };
+                match std::env::var("OSD_BLUR_REGION").as_deref() {
+                    Ok("full") => region.add(0, 0, self.requested_size.0, self.requested_size.1),
+                    Ok("rect") => region.add(
+                        panel.x.floor() as i32,
+                        panel.y.floor() as i32,
+                        panel.w.ceil() as i32,
+                        panel.h.ceil() as i32,
+                    ),
+                    _ => {
+                        for (x, y, w, h) in rounded_region_spans(panel, radius) {
+                            region.add(x, y, w, h);
+                        }
+                    }
+                }
+                info!("blur: set_blur_region sent, panel={:?}", (panel.x, panel.y, panel.w, panel.h));
+                effect.set_blur_region(Some(&region));
+                region.destroy();
+                self.background_effect_surface = Some(effect);
+            }
+        }
 
         self.surface = Some(surface);
         self.layer = Some(layer);
@@ -679,6 +869,17 @@ impl Osd {
             revision,
             &mut self.icons,
         )?;
+        if self.debug.dump && self.debug.last_dump != Some(self.content_revision) {
+            if let Some(f) = &self.frame {
+                f.surface.flush();
+                let path = format!("/tmp/osd-frame-r{}.png", self.content_revision);
+                if let Ok(mut file) = std::fs::File::create(&path) {
+                    let _ = f.surface.write_to_png(&mut file);
+                    info!("DBG wrote {path}");
+                }
+            }
+            self.debug.last_dump = Some(self.content_revision);
+        }
         Ok(())
     }
 
@@ -720,6 +921,13 @@ impl Osd {
             }
         };
         renderer::composite(&frame.surface, mapping.data_mut(), stride, f64::from(alpha))?;
+        if self.debug.dump {
+            info!(
+                "DBG buffer {}x{} alpha={:.2}: {}",
+                device_w, device_h, alpha,
+                probe_buffer(&*mapping.data_mut(), stride as usize, device_w as usize, device_h as usize)
+            );
+        }
         if self.last_content_render.is_none() {
             debug!("first frame submitted after {:?}", self.started.elapsed());
         }
@@ -762,6 +970,9 @@ impl Osd {
     }
 
     fn destroy_surface(&mut self) {
+        if let Some(effect) = self.background_effect_surface.take() {
+            effect.destroy();
+        }
         if let Some(surface) = &self.surface {
             surface.attach(None, 0, 0);
             surface.commit();
@@ -771,6 +982,9 @@ impl Osd {
         }
         if let Some(surface) = self.surface.take() {
             surface.destroy();
+        }
+        if let Some(manager) = self.background_effect.take() {
+            manager.destroy();
         }
         // Drop buffer proxies without sending `destroy`: some may still be
         // attached to the compositor until the connection closes moments
@@ -826,6 +1040,7 @@ impl Osd {
         }
         self.configured = true;
         debug!("configured after {:?}", self.started.elapsed());
+        debug!("configure serial={serial} got={width}x{height} requested={:?}", self.requested_size);
     }
 
     fn handle_surface_event(&mut self, event: wl_surface::Event) {
@@ -865,6 +1080,26 @@ delegate_noop!(Osd: ignore wl_shm::WlShm);
 delegate_noop!(Osd: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(Osd: ignore wl_region::WlRegion);
 delegate_noop!(Osd: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
+delegate_noop!(Osd: ignore ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1);
+
+impl Dispatch<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1, ()> for Osd {
+    fn event(
+        state: &mut Self,
+        _manager: &ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1,
+        event: ext_background_effect_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let ext_background_effect_manager_v1::Event::Capabilities {
+            flags: wayland_client::WEnum::Value(flags),
+        } = event
+        {
+            state.background_blur_supported =
+                flags.contains(ext_background_effect_manager_v1::Capability::Blur);
+        }
+    }
+}
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Osd {
     fn event(
@@ -988,6 +1223,15 @@ pub fn run(content: Content, config: Config, server: Server) -> Result<(), OsdEr
     let layer_shell = globals
         .bind::<zwlr_layer_shell_v1::ZwlrLayerShellV1, _, _>(&qh, 1..=4, ())
         .map_err(|_| OsdError::NoLayerShell)?;
+    // Optional staging protocol: unavailable compositors fall back to the
+    // renderer's frosted tint for the `blur` material.
+    let background_effect = globals
+        .bind::<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1, _, _>(
+            &qh,
+            1..=1,
+            (),
+        )
+        .ok();
 
     let mut outputs = Vec::new();
     let registry = globals.registry();
@@ -1015,6 +1259,7 @@ pub fn run(content: Content, config: Config, server: Server) -> Result<(), OsdEr
         compositor,
         shm,
         layer_shell,
+        background_effect,
         outputs,
         started,
     )?;
@@ -1126,6 +1371,44 @@ mod tests {
 
     fn default_config() -> Config {
         Config::default()
+    }
+
+    #[test]
+    fn blur_region_spans_follow_the_rounded_panel() {
+        let panel = Rect {
+            x: 10.0,
+            y: 20.0,
+            w: 100.0,
+            h: 60.0,
+        };
+        let spans = rounded_region_spans(panel, 12.0);
+        assert!(!spans.is_empty());
+
+        let top = spans.first().unwrap();
+        let middle = spans[spans.len() / 2];
+        assert!(top.0 > middle.0, "top corner must be inset");
+        assert!(
+            top.0 + top.2 < middle.0 + middle.2,
+            "top corner must be narrower"
+        );
+
+        for (x, y, w, h) in spans {
+            assert!(x >= 10 && y >= 20);
+            assert!(x + w <= 110, "span {x}+{w} escapes the panel");
+            assert!(y + h <= 80);
+            assert!(w > 0 && h > 0);
+        }
+    }
+
+    #[test]
+    fn blur_and_glass_request_backdrop_blur_when_capable() {
+        assert!(wants_backdrop_blur(Material::Blur, true));
+        assert!(wants_backdrop_blur(Material::Glass, true));
+        assert!(!wants_backdrop_blur(Material::Blur, false));
+        assert!(!wants_backdrop_blur(Material::Glass, false));
+        for material in [Material::Solid, Material::Transparent] {
+            assert!(!wants_backdrop_blur(material, true));
+        }
     }
 
     #[test]

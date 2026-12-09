@@ -109,6 +109,35 @@ fn f05_level_content_requests_neutral_icons() {
     assert!(!level.contains("\"color\""));
 }
 
+/// Every concrete content type must paint its panel through the renderer's
+/// material pipeline. Reading the directory means a future `*_layout.rs`
+/// cannot silently bypass it.
+#[test]
+fn f07_every_renderable_content_uses_the_material_panel() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/renderer/content");
+    let mut checked = 0;
+    for entry in fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+            continue;
+        }
+        let source = fs::read_to_string(&path).unwrap();
+        if !source.contains("impl RenderableContent for") {
+            continue;
+        }
+        checked += 1;
+        assert!(
+            source.contains("renderer.draw_panel("),
+            "{} implements RenderableContent and must paint via Renderer::draw_panel",
+            path.display()
+        );
+    }
+    assert!(
+        checked >= 2,
+        "expected keyboard and level content, found {checked}"
+    );
+}
+
 #[test]
 fn f06_provider_owns_the_dip_mapping() {
     let provider = read("src/icons/system.rs");

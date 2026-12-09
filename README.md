@@ -1,178 +1,387 @@
-# osd
+# OSD — On-Screen Display for theOS
 
-A lightning-fast, lightweight native Wayland OSD (On-Screen Display) for keyboard layout, volume, and brightness notifications.
+**OSD** is a lightweight, high-performance on-screen display system for [theOS](https://github.com/hytalo-bassi/theos), providing contextual visual feedback for user actions with minimal resource overhead. It displays system events (volume, brightness, keyboard layout changes) with customizable materials, themes, and dynamic icon support.
 
-`osd` displays a transient, elegantly styled panel featuring a stateful icon, percentage or layout information, and smooth fade or slide transitions. It is designed to be invoked instantly from compositor keybinds without leaving background daemons or idle processes behind.
-
-![Example panel](docs/preview.png)
+Part of the **theOS ecosystem**, OSD integrates with `theos-sessiond` for dynamic control while maintaining zero hard dependencies on the session manager.
 
 ## Features
 
-- **Pure Wayland Native:** Uses `wl_shm` and `zwlr_layer_shell_v1` directly—no GTK, Qt, Electron, or X11 dependencies.
-- **High-Performance Rendering:** Cairo and Pango rendering with absolute pixel sizes and full HiDPI/scaling support.
-- **Rich Visuals:** Rounded panels, configurable borders, drop shadows, and built-in fallback glyphs.
-- **Dynamic Icons:** Full support for Dynamic Icon Protocol (DIP) SVG collections with vector scaling and parameter binding.
-- **Smooth Animations:** Buffer-alpha fading and layer-shell margin slide transitions.
-- **Zero Idle Footprint:** Event-driven `poll(2)` loop with a single `timerfd`. The server automatically exits as soon as notifications fade out.
-- **Secure Singleton IPC:** Fast Unix socket communication with strict permission enforcement (`0700`/`0600`), peer-UID validation, bounded payloads, and automatic stale socket recovery.
-- **Flexible Configuration:** Comprehensive YAML configuration with sensible defaults for every property.
-- **Desktop Integration:** Optional automatic color inheritance from `theos-sessiond` (`config.ui`) or explicit local color overrides.
+- **Four Material Systems**: `solid`, `transparent`, `blur` (with compositor backdrop blur), and experimental `glass`
+- **Dynamic Icon Protocol (DIP)**: Custom themed icons with granular collection support
+- **Low Resource Footprint**: minimal CPU usage
+- **Wayland Native**: Full support for layer-shell, background blur protocols (`ext-background-effect`)
+- **System Integration**: Displays volume, brightness, and keyboard layout changes
+- **Configuration-Driven**: YAML configuration with runtime control via `theosctl`
 
----
+## Screenshots
 
-## Requirements
+### Material Comparison
 
-### Runtime
-- A Wayland compositor supporting `zwlr_layer_shell_v1` (such as Niri, Sway, Hyprland, or River).
-- Cairo, Pango, fontconfig, and at least one system font.
-- `XDG_RUNTIME_DIR` set to a private per-user runtime directory.
+Each material shown with volume, brightness, and keyboard layout content:
 
-### Build Dependencies
-- Rust 1.89 or newer.
-- `pkg-config` and development headers for Wayland, Cairo, and Pango.
+**Solid Material** — Opaque, high-contrast panel
 
-#### Installing Build Dependencies
-- **Arch Linux:**
-  ```sh
-  sudo pacman -S --needed base-devel pkgconf wayland cairo pango
-  ```
-- **Debian / Ubuntu:**
-  ```sh
-  sudo apt install build-essential pkg-config libwayland-dev libcairo2-dev libpango1.0-dev
-  ```
-- **Fedora:**
-  ```sh
-  sudo dnf install gcc pkgconf-pkg-config wayland-devel cairo-devel pango-devel
-  ```
+**Transparent Material** — Wallpaper visible through content
 
----
+**Blur Material** — Frosted glass with compositor backdrop blur
+
+**Glass Material** — Liquid glass simulation (gradient, specular rim, glow)
+
+## Project Purpose
+
+OSD provides **simple, fast system visual feedback** through:
+
+1. **CLI-driven display**: Direct command invocation for volume, brightness, keyboard events
+2. **Dynamic control**: Material and position changes via `theosctl` without restarting
+3. **Session integration**: Uses `theos-sessiond` configuration snapshots for fast, synchronized updates
+4. **Compositor-aware rendering**: Leverages Wayland protocols for native effects (backdrop blur, layer positioning)
+
+**Dependency note**: OSD does not require `theos-sessiond` to function. It reads an optional high-speed configuration snapshot (`/run/user/*/osd.conf`) when available, enabling dynamic control from the session manager. Without it, OSD uses local `~/.config/osd/config.yaml`.
 
 ## Installation
 
-Build the release binary (optimized for size and speed):
+### Requirements
 
-```sh
+- **Linux** (any distribution)
+- **Wayland compositor** (Niri, Sway, etc.)
+- **Rust toolchain** (1.89+)
+- **System libraries**: libcairo2, libpango-1.0, libwayland-client
+
+### Dependencies
+
+Debian/Ubuntu:
+```bash
+sudo apt install libcairo2-dev libpango-1.0-dev libwayland-dev
+```
+
+Fedora/RHEL:
+```bash
+sudo dnf install cairo-devel pango-devel wayland-devel
+```
+
+Arch:
+```bash
+sudo pacman -S cairo pango wayland
+```
+
+### Build and Install
+
+```bash
+git clone https://github.com/hytalo-bassi/osd
+cd osd
+
+# Build release binary
 cargo build --release
+
+# Install to ~/.local/bin (or /usr/local/bin)
+mkdir -p ~/.local/bin
+cp target/release/osd ~/.local/bin/
+
+# Verify installation
+osd --version
 ```
 
-Install the binary and default configuration:
+### Verification
 
-```sh
-install -Dm755 target/release/osd ~/.local/bin/osd
-mkdir -p ~/.config/osd
-install -m644 config.example.yaml ~/.config/osd/config.yaml
+Test basic functionality:
+```bash
+# Display volume OSD
+osd volume 75
+
+# Display brightness OSD
+osd brightness 50
+
+# Display keyboard layout
+osd keyboard-layout US "English (US)"
 ```
-
-Ensure `~/.local/bin` is included in your `PATH`. There is no systemd service or background daemon required.
-
----
-
-## Usage
-
-```text
-Usage:
-  osd [OPTIONS] keyboard-layout <ACRONYM> <FULL_NAME>
-  osd [OPTIONS] volume <0-100> [--muted]
-  osd [OPTIONS] brightness <0-100>
-  osd --help
-  osd --version
-
-Options:
-  -c, --config <PATH>   Use an alternate configuration file
-  -h, --help            Print this help
-  -V, --version         Print version information
-```
-
-### Examples
-
-```sh
-# Keyboard layout notification
-osd keyboard-layout BR "Português (Brasil)"
-
-# Volume notification (unmuted or muted)
-osd volume 73
-osd volume 0 --muted
-
-# Display brightness notification
-osd brightness 40
-
-# Using a custom configuration file
-osd --config ~/.config/osd/hidpi.yaml brightness 85
-```
-
-`volume` and `brightness` accept percentages between `0` and `100`. Volume and brightness share a clean vertical layout featuring a dynamic icon, a progress slider, and centered percentage text.
-
----
 
 ## Configuration
 
-Configuration is loaded from `$XDG_CONFIG_HOME/osd/config.yaml` (falling back to `~/.config/osd/config.yaml`). If the file is missing, built-in defaults are used. Malformed properties safely fall back individually with a warning.
+### File Location
 
-See [`config.example.yaml`](config.example.yaml) for a fully annotated reference. Key sections include:
+- **User config**: `~/.config/osd/config.yaml`
+- **Session snapshot** (optional): `/run/user/$UID/snapshot-config.json` (updated dynamically by `theos-sessiond`)
 
-- **`colors`**: Background, foreground, primary accent, secondary text, border, and shadow.
-- **`typography`**: Font family, font sizes, and weights.
-- **`icon`**: Custom icon paths or Dynamic Icon Protocol (DIP) collection themes (`theme` / `theme_path`).
-- **`geometry`**: Panel dimensions, padding, corner radius, and spacing.
-- **`position`**: Horizontal and vertical alignment (`left`, `center`, `right`, `top`, `bottom`), explicit coordinates, and target monitor (`focused` or output name).
-- **`animation`**: Transition kind (`fade`, `slide`, `none`) and duration.
-- **`timer`**: Visibility duration in milliseconds before fade-out.
-- **`level`**: Slider dimensions, text sizing, and brightness warm color tint.
+### Basic Example
 
-### Desktop Color Integration
-When running in a supported desktop environment, `osd` automatically synchronizes its color palette with `theos-sessiond` (`config.ui`) so your accent and background colors remain consistent across your workspace without manual duplication. Local color overrides in your configuration take precedence over session tokens.
+```yaml
+# Panel material (default: solid)
+material: glass
 
----
+# Colors
+colors:
+  background: "#1A1D24"
+  foreground: "#E6E8EF"
+  primary: "#89B4FA"
+  secondary: "#A6ADC8"
+  border: "#313543"
+  shadow: "none"  # or "#00000066" for drop shadow
 
-## Compositor Integration (e.g., Niri)
+# Display timing
+timer:
+  duration_ms: 1200
 
-To display notifications when changing keyboard layouts, volume, or brightness, bind the action keys in your compositor configuration.
+# Position (centered at top)
+position:
+  horizontal: center
+  vertical: top
+  y: 40
 
-### Niri Keybindings (`~/.config/niri/config.kdl`)
+# Level (volume/brightness) panel
+level:
+  width: 280
+  height: 220
+  padding: 20
+  radius: 28
+  icon_size: 24
+  slider:
+    height: 6
+    gap: 16
 
-**Keyboard Layout Switching:**
+# Icon theme (Dynamic Icon Protocol)
+icon:
+  size: 42
+  theme: "theos-default"  # or custom path
+```
+
+See `config.example.yaml` for all available options.
+
+### Changing Materials at Runtime
+
+Using `theosctl`:
+```bash
+# Change to blur material
+theosctl osd set material blur
+
+# Change to transparent
+
+
+# Change to glass
+theosctl osd set material glass
+
+# Reset to solid
+theosctl osd set material solid
+```
+
+Via configuration file:
+```yaml
+# Edit ~/.config/osd/config.yaml
+material: "blur"  # Options: solid, transparent, blur, glass
+```
+
+Changes take effect on the next OSD display event.
+
+## Usage
+
+### Display Content
+
+Volume (0-100):
+```bash
+osd volume 75
+osd volume 0 --muted
+```
+
+Brightness (0-100):
+```bash
+osd brightness 50
+```
+
+Keyboard layout (identifier and name):
+```bash
+osd keyboard-layout BR "Português (Brasil)"
+osd keyboard-layout US "English (US)"
+osd keyboard-layout DE "Deutsch"
+```
+
+### Common Workflows
+
+**Desktop Environment Integration**
+
+Bind to keyboard shortcuts in your Wayland compositor:
+
+Niri (`~/.config/niri/config.kdl`):
 ```kdl
-Mod+Space {
-    switch-layout "next"
-    spawn "osd" "keyboard-layout" "BR" "Português (Brasil)"
-}
+bind "Super+Page_Down" { spawn "osd" "volume" "5"; }
+bind "Super+Page_Up"   { spawn "osd" "volume" "95"; }
+bind "Super+Home"      { spawn "osd" "brightness" "50"; }
 ```
 
-## Security & Reliability
+Sway (`~/.config/sway/config`):
+```
+bindsym XF86AudioLowerVolume exec osd volume 10
+bindsym XF86AudioRaiseVolume exec osd volume 90
+bindsym XF86MonBrightnessDown exec osd brightness 20
+bindsym XF86MonBrightnessUp exec osd brightness 100
+```
 
-- **Strict Permissions:** Runtime sockets and locks are created with `0700` and `0600` permissions.
-- **Peer Validation:** Connections are verified via `SO_PEERCRED` to reject unauthorized UIDs.
-- **Input Sanitization:** IPC messages and SVG assets are strictly bounded, UTF-8 validated, and sandbox-checked against path traversal and external resource inclusion.
-- **Crash Recovery:** Automatic stale socket cleanup and `flock` serialization prevent race conditions during rapid notifications.
+**Custom Configuration per OSD Type**
 
----
+Create separate config files:
+```bash
+# ~/.config/osd/material-blur.yaml
+material: blur
+# ... other settings
 
-## Testing
+# Use with:
+osd --config ~/.config/osd/material-blur.yaml volume 50
+```
 
-Run unit and integration tests:
+**Dynamic Icon Themes**
 
-```sh
+Configure custom icon collections via DIP:
+```yaml
+icon:
+  theme: "my-custom-theme"  # Loads from $XDG_DATA_DIRS/icons/my-custom-theme
+  size: 32
+```
+
+## Architecture
+
+```
+┌─ OSD (Wayland Client) ────────────────────────────────┐
+│                                                        │
+│  ┌─ CLI Layer ────────────────────────────────────┐   │
+│  │ Argument parsing (volume/brightness/keyboard) │   │
+│  └────────────────────────────────────────────────┘   │
+│                           ↓                            │
+│  ┌─ Configuration ─────────────────────────────────┐  │
+│  │ YAML config + session snapshot resolution      │  │
+│  └────────────────────────────────────────────────┘  │
+│                           ↓                            │
+│  ┌─ Content Factory ───────────────────────────────┐  │
+│  │ Create content objects (Level/Keyboard)        │  │
+│  └────────────────────────────────────────────────┘  │
+│                           ↓                            │
+│  ┌─ Renderer ──────────────────────────────────────┐  │
+│  │ Cairo-based rendering with material dispatch   │  │
+│  │ ├─ Material Paint (solid/transparent/blur)     │  │
+│  │ ├─ Icon Rendering (DIP-aware)                  │  │
+│  │ ├─ Text Layout (Pango)                         │  │
+│  │ └─ Geometry Computation                        │  │
+│  └────────────────────────────────────────────────┘  │
+│                           ↓                            │
+│  ┌─ Wayland Surface ───────────────────────────────┐  │
+│  │ Layer-shell, opaque regions, blur requests     │  │
+│  │ ├─ Background Blur (ext-background-effect)     │  │
+│  │ ├─ Opaque Regions (compositor optimization)    │  │
+│  │ └─ Input Regions (non-interactive)             │  │
+│  └────────────────────────────────────────────────┘  │
+│                           ↓                            │
+│          Wayland Compositor (Niri/Sway/KDE)          │
+└─────────────────────────────────────────────────────┘
+```
+
+**Key Design Decisions:**
+
+- **No background service**: OSD is purely event-driven; each invocation creates a temporary surface
+- **Minimal dependencies**: Only Cairo, Pango, and Wayland libraries; no DBus, Systemd, or session manager required
+- **Material abstraction**: All content types (volume, brightness, keyboard) use the same material pipeline
+- **Compositor-aware**: Uses layer-shell for overlay positioning, opaque regions for optimization, and optional blur protocol
+
+## Development
+
+### Setup
+
+```bash
+cd theOS/osd
+
+# Install development dependencies
+cargo fetch
+
+# Run tests
 cargo test
+
+# Format code
+cargo fmt
+
+# Static analysis (must pass)
+cargo clippy --all-targets -- -D warnings
 ```
 
-Live Wayland integration and stress tests can be run in an isolated headless/nested session:
+### Build Variants
 
-```sh
-OSD_LIVE_TESTS=1 cargo test --test live -- --test-threads=1
+Debug build (fast iteration):
+```bash
+cargo build
 ```
 
----
-
-## Uninstallation
-
-```sh
-rm -f ~/.local/bin/osd ~/.local/bin/niri-layout-osd
-rm -f ~/.config/osd/config.yaml
-rmdir ~/.config/osd 2>/dev/null || true
+Release build (optimized):
+```bash
+cargo build --release
 ```
 
----
+### Project Structure
+
+```
+osd/
+├── src/
+│   ├── main.rs              # CLI entry point, argument parsing
+│   ├── config.rs            # YAML parsing, Material enum
+│   ├── color.rs             # Color parsing and utilities
+│   ├── osd.rs               # Wayland surface lifecycle, blur protocol
+│   ├── renderer/
+│   │   ├── mod.rs           # Renderer struct, frame building
+│   │   ├── geometry.rs      # Layout computation, rectangles
+│   │   ├── text.rs          # Pango text rendering
+│   │   ├── panel.rs         # Material paint passes (solid/blur/glass)
+│   │   ├── draw.rs          # Cairo primitives (rounded rects, borders)
+│   │   ├── icon.rs          # Icon rendering
+│   │   ├── surface.rs       # Surface and buffer utilities
+│   │   └── content/         # Content types
+│   │       ├── level_layout.rs    # Volume/brightness layout
+│   │       ├── keyboard_layout.rs # Keyboard layout
+│   │       └── components.rs      # Shared UI components
+│   ├── icons/
+│   │   ├── prepare.rs       # DIP icon preparation and SVG handling
+│   │   └── raster.rs        # Icon rasterization
+│   └── keyboard_layout.rs   # Keyboard database (XKB layout matching)
+├── Cargo.toml
+├── config.example.yaml
+└── README.md
+```
+
+## Troubleshooting
+
+**OSD not appearing**
+
+1. Verify Wayland is running: `echo $WAYLAND_DISPLAY`
+2. Check configuration: `osd --config /dev/null volume 50`
+3. Test without custom config: `osd volume 50`
+4. Check logs: `osd volume 50 2>&1 | head -20`
+
+**Gray background visible**
+
+- Ensure `shadow: "none"` or use a transparent color (e.g., `"#00000000"`)
+- Verify material is not set to `transparent` unintentionally
+
+**Blur not working**
+
+- Confirm compositor supports `ext-background-effect` protocol (Niri 26.04+)
+- Some compositors need layer-rule definitions
+- Fallback frosted tint will render regardless
+- Check compositor logs for protocol support
+
+**Icons not displaying**
+
+- Verify icon theme path: `ls ~/.local/share/icons/theos-default`
+- Check DIP collection name in config: `icon.theme: "theos-default"`
+- Use built-in keyboard icon as fallback: set `icon.path: ""`
 
 ## License
 
-MIT.
+MIT License. See [LICENSE](LICENSE) file.
+
+## Related Projects
+
+- [theOS](https://github.com/hytalo-bassi/theOS) — In-construction modular reactive desktop environment.
+- [theos-sessiond](https://github.com/hytalo-bassi/sessiond) — `theosctl` provider. Canonical, hot-reloadable D-Bus session configuration system and protocol.
+
+## Contributing
+
+Contributions welcome. Please ensure:
+- Tests pass: `cargo test`
+- Code is formatted: `cargo fmt`
+- Linting passes: `cargo clippy -- -D warnings`
+- Changes are documented in commit messages
+
+For detailed contribution guidelines, see [CONTRIBUTING.md](CONTRIBUTING.md).

@@ -485,6 +485,7 @@ dependencies = [
  "serde_yaml_ng",
  "thiserror",
  "wayland-client",
+ "wayland-protocols",
  "wayland-protocols-wlr",
 ]
 

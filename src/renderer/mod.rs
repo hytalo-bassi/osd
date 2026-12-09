@@ -41,7 +41,7 @@ pub(crate) use geometry::{
 pub(crate) use icon::{clip_icon_container, draw_icon_container, IconContainerStyle, IconState};
 pub(crate) use panel::PanelStyle;
 pub(crate) use surface::draw_surface_fitted;
-pub(crate) use text::{draw_text, TextBlock, TextLine, TextStyle};
+pub(crate) use text::{TextBlock, TextDraw, TextLine, TextStyle};
 
 const MAX_DEVICE_PIXELS: i64 = 32 * 1024 * 1024;
 
@@ -72,15 +72,19 @@ impl Renderer {
         &mut self.icon
     }
 
-    /// Draws the standard panel background and border.
+    /// Draws the configured material for the panel.
+    ///
+    /// This is the only background entry point offered to content, so every
+    /// current and future `RenderableContent` inherits the same material.
     pub(crate) fn draw_panel(
         &self,
         cr: &Context,
         panel: Rect,
         radius: f64,
         style: PanelStyle,
+        scale: UiScale,
     ) -> Result<(), cairo::Error> {
-        panel::draw_panel(
+        panel::draw_material_panel(
             cr,
             panel,
             radius,
@@ -89,7 +93,17 @@ impl Renderer {
                 border: self.config.colors.border,
             },
             style,
+            self.config.material,
+            scale,
         )
+    }
+
+    /// Draws prepared text using the configured material.
+    ///
+    /// Translucent materials get a subtle dark offset pass so labels remain
+    /// readable over bright wallpapers without making the panel opaque.
+    pub(crate) fn draw_text(&self, cr: &Context, draw: &TextDraw<'_>, scale: UiScale) {
+        text::draw_text_for_material(cr, draw, self.config.material, scale);
     }
 
     #[cfg(test)]
@@ -308,6 +322,139 @@ mod tests {
         assert!(
             foreground_pixels > 0,
             "percent caption must be drawn in the configured foreground colour"
+        );
+    }
+
+    /// Samples a panel pixel that is inside the rounded rectangle but outside
+    /// every content element, so it reflects the material fill only.
+    fn material_sample(material: crate::config::Material, content: &Content) -> [u8; 4] {
+        let cfg = Config {
+            material,
+            ..Config::default()
+        };
+        let (width, height) = content.surface_size(&cfg);
+        let mut renderer = Renderer::new(cfg.clone());
+        let mut frame = renderer.build_frame(content, width, height, 1).unwrap();
+        frame.flush();
+
+        let panel = compute_panel_rect(
+            width,
+            height,
+            UiScale::new(1.0),
+            cfg.colors.shadow.is_some(),
+        );
+        let x = (panel.right() - 10.0).round() as usize;
+        let y = (panel.y + 10.0).round() as usize;
+        let stride = frame.stride() as usize;
+        let data = frame.data().unwrap();
+        let offset = y * stride + x * 4;
+        [
+            data[offset + 2],
+            data[offset + 1],
+            data[offset],
+            data[offset + 3],
+        ]
+    }
+
+    #[test]
+    fn every_content_uses_the_configured_material() {
+        use crate::config::Material;
+
+        let contents = [
+            kb("BR", "Brasil"),
+            Content::level(LevelKind::Volume, 50),
+            Content::level(LevelKind::Brightness, 50),
+        ];
+
+        for content in &contents {
+            let solid = material_sample(Material::Solid, content);
+            let transparent = material_sample(Material::Transparent, content);
+            let blur = material_sample(Material::Blur, content);
+            let glass = material_sample(Material::Glass, content);
+            let name = content.type_name();
+
+            assert!(solid[3] > 200, "{name}: solid panel must be opaque");
+            assert_eq!(
+                transparent[3], 0,
+                "{name}: transparent panel must not paint the interior"
+            );
+            assert!(
+                blur[3] > 0 && blur[3] < 255,
+                "{name}: blur panel must be translucent, got {blur:?}"
+            );
+            assert!(
+                glass[3] > 0 && glass[3] < 255,
+                "{name}: glass panel must be translucent, got {glass:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn glass_text_is_drawn_with_a_legibility_shadow() {
+        use crate::config::Material;
+        use crate::renderer::text::{TextDraw, TextParams};
+        use cairo::{Context, Format, ImageSurface, Operator};
+        use pango::Alignment;
+
+        fn dark_pixels(material: Material) -> usize {
+            let cfg = Config {
+                material,
+                ..Config::default()
+            };
+            let renderer = Renderer::new(cfg.clone());
+
+            let mut surface = ImageSurface::create(Format::ARgb32, 160, 60).unwrap();
+            {
+                let cr = Context::new(&surface).unwrap();
+                cr.set_operator(Operator::Source);
+                cr.set_source_rgba(0.0, 0.0, 0.0, 0.0);
+                cr.paint().unwrap();
+                cr.set_operator(Operator::Over);
+                let draw = TextDraw {
+                    text: "50%".into(),
+                    x: 10.0,
+                    y: 10.0,
+                    params: TextParams {
+                        font: "Sans",
+                        size: 24.0,
+                        weight: 400,
+                        color: cfg.colors.foreground,
+                        width: 140.0,
+                        alignment: Alignment::Left,
+                    },
+                };
+                renderer.draw_text(&cr, &draw, UiScale::new(1.0));
+            }
+            surface.flush();
+
+            let stride = surface.stride() as usize;
+            let data = surface.data().unwrap();
+            let mut dark = 0;
+            for y in 0..60 {
+                for x in 0..160 {
+                    let offset = y * stride + x * 4;
+                    let (b, g, r, a) = (
+                        data[offset],
+                        data[offset + 1],
+                        data[offset + 2],
+                        data[offset + 3],
+                    );
+                    if a > 40 && r < 12 && g < 12 && b < 12 {
+                        dark += 1;
+                    }
+                }
+            }
+            dark
+        }
+
+        assert_eq!(
+            dark_pixels(Material::Solid),
+            0,
+            "solid material must not add a text shadow"
+        );
+        assert!(
+            dark_pixels(Material::Glass) > 0,
+            "glass material must add a legibility shadow"
         );
     }
 

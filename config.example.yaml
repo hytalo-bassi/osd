@@ -18,6 +18,15 @@ colors:
   border:     "#313543"   # 1px border; use "none" to disable
   shadow:     "none"      # optional soft shadow, e.g. "#00000066"
 
+# Panel material: solid | transparent | blur | glass
+# - solid:       opaque palette fill (default)
+# - transparent: no interior fill; the wallpaper shows through
+# - blur:        translucent frost; requests compositor backdrop blur when
+#                the staging ext-background-effect protocol is available
+# - glass:       experimental simulated "liquid glass" (vertical tint,
+#                directional specular rim, clipped inner glow)
+material: "solid"
+
 typography:
   family: "Sans"          # any fontconfig family
   acronym_size: 30        # logical pixels, not points
@@ -64,13 +73,13 @@ timer:
   duration_ms: 1200
 
 # Volume / brightness OSDs (`osd volume 73`, `osd brightness 40`).
-# These share one vertical layout: a big stateful icon on top, a thin slider
-# below it, and the real percentage centered underneath. The slider `fill`
+# These share one horizontal layout: the icon on start, a slider
+# and the percentage text below it. The slider `fill`
 # inherits the session-wide `config.ui.accent` exactly like `colors.primary`
 # above, so an unchanged value follows the global accent.
 level:
-  width: 280           # clamp(240, 18vw, 380) guideline; static default here
-  height: 220          # validation bound; rendered height follows content
+  width: 280
+  height: 220
   padding: 20
   radius: 28
   icon_container_size: 120

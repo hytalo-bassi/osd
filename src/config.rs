@@ -31,6 +31,8 @@ pub enum Material {
     Blur,
     Transparent,
     Solid,
+    /// Simulated "liquid glass": tinted gradient, specular rim, inner glow.
+    Glass,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1105,6 +1107,7 @@ fn parse_material(value: &str, warnings: &mut Vec<String>) -> Material {
         "blur" => Material::Blur,
         "transparent" => Material::Transparent,
         "solid" => Material::Solid,
+        "glass" => Material::Glass,
         other => {
             warnings.push(format!("material: `{other}` is invalid; using solid"));
             Material::Solid
@@ -1369,6 +1372,28 @@ timer:
         let (cfg, warnings) = parse("animation:\n  type: sparkle\n");
         assert_eq!(cfg.animation.kind, AnimationKind::Fade);
         assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn every_material_variant_parses() {
+        for (text, expected) in [
+            ("solid", Material::Solid),
+            ("transparent", Material::Transparent),
+            ("blur", Material::Blur),
+            ("glass", Material::Glass),
+        ] {
+            let (cfg, warnings) = parse(&format!("material: {text}\n"));
+            assert!(warnings.is_empty(), "{text}: {warnings:?}");
+            assert_eq!(cfg.material, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn unknown_material_warns_and_falls_back_to_solid() {
+        let (cfg, warnings) = parse("material: frosted\n");
+        assert_eq!(cfg.material, Material::Solid);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("material"));
     }
 
     #[test]

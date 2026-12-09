@@ -12,8 +12,8 @@ use crate::config::{Config, Geometry};
 use crate::icon_provider::IconRequest;
 use crate::keyboard_layout::Content as KeyboardContent;
 use crate::renderer::{
-    clip_icon_container, draw_icon_container, draw_surface_fitted, draw_text, rounded_rect, Align,
-    ColorExt, IconContainerStyle, IconSlot, Insets, PanelStyle, Rect, RenderError, Renderer, Stack,
+    clip_icon_container, draw_icon_container, draw_surface_fitted, rounded_rect, Align, ColorExt,
+    IconContainerStyle, IconSlot, Insets, PanelStyle, Rect, RenderError, Renderer, Stack,
     StackItem, TextBlock, TextLine, TextStyle, UiScale, MIN_CONTAINER_SIZE,
 };
 
@@ -136,7 +136,7 @@ impl RenderableContent for KeyboardContent {
     ) -> Result<(), RenderError> {
         let layout = compute_keyboard_layout(&renderer.config().geometry, panel, scale);
         let radius = scale.apply(renderer.config().geometry.radius);
-        renderer.draw_panel(cr, panel, radius, PanelStyle::inset(scale))?;
+        renderer.draw_panel(cr, panel, radius, PanelStyle::inset(scale), scale)?;
 
         let style = {
             let config = renderer.config();
@@ -179,7 +179,7 @@ impl RenderableContent for KeyboardContent {
         let config = renderer.config();
         let block = text_block(config, panel, self, scale);
         for draw in block.layout(cr, layout.text) {
-            draw_text(cr, &draw);
+            renderer.draw_text(cr, &draw, scale);
         }
 
         Ok(())
