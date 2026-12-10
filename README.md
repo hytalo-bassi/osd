@@ -36,7 +36,7 @@ OSD provides **simple, fast system visual feedback** through:
 3. **Session integration**: Uses `theos-sessiond` configuration snapshots for fast, synchronized updates
 4. **Compositor-aware rendering**: Leverages Wayland protocols for native effects (backdrop blur, layer positioning)
 
-**Dependency note**: OSD does not require `theos-sessiond` to function. It reads an optional high-speed configuration snapshot (`/run/user/*/osd.conf`) when available, enabling dynamic control from the session manager. Without it, OSD uses local `~/.config/osd/config.yaml`.
+**Dependency note**: OSD does not require `theos-sessiond` to function. It reads the optional high-speed configuration snapshot at `$XDG_RUNTIME_DIR/sessiond/snapshot-config.json` when available, enabling dynamic control from the session manager. Without it, OSD uses local `~/.config/osd/config.yaml`.
 
 ## Installation
 
@@ -100,7 +100,19 @@ osd keyboard-layout US "English (US)"
 ### File Location
 
 - **User config**: `~/.config/osd/config.yaml`
-- **Session snapshot** (optional): `/run/user/$UID/snapshot-config.json` (updated dynamically by `theos-sessiond`)
+- **Session snapshot** (optional): `$XDG_RUNTIME_DIR/sessiond/snapshot-config.json` (updated dynamically by `theos-sessiond`)
+
+Configuration precedence, lowest to highest:
+
+1. Built-in defaults
+2. `~/.config/osd/config.yaml`
+3. `config.osd.*` values from the sessiond snapshot
+4. `config.ui.*` system-wide tokens (`accent`, `foreground`, `muted`, `background`, `border`)
+
+The snapshot always includes every schema default. OSD treats a snapshot value
+equal to the built-in default as "not overridden", so a YAML setting stays
+effective until the matching `config.osd.*` key is changed through `theosctl`.
+Changes apply on the next OSD display event.
 
 ### Basic Example
 
@@ -146,22 +158,55 @@ icon:
 
 See `config.example.yaml` for all available options.
 
-### Changing Materials at Runtime
+### Changing Configuration at Runtime
 
-Using `theosctl`:
+OSD ships its sessiond schema (`schemas/config.osd.json`). `make install`
+copies it to `$(XDG_DATA_HOME:-~/.local/share)/theos/schemas.d/config.osd.json`.
+After installing or changing the schema, restart `theos-sessiond` (or run
+`theosctl config reload` when only values changed) so the namespace is loaded.
+
+Inspect the namespace and its current values:
+
 ```bash
-# Change to blur material
-theosctl osd set material blur
-
-# Change to transparent
-
-
-# Change to glass
-theosctl osd set material glass
-
-# Reset to solid
-theosctl osd set material solid
+theosctl schema show config.osd
+theosctl get config.osd --all
 ```
+
+Set any field using its dotted path. Values are validated against the schema
+(type, range, pattern) before they are stored:
+
+```bash
+# Material: solid, transparent, blur, glass
+theosctl set config.osd.material glass
+
+# Colors
+theosctl set config.osd.colors.background "#1A1D24"
+theosctl set config.osd.colors.primary "#89B4FA"
+
+# Geometry and position
+theosctl set config.osd.geometry.width 320
+theosctl set config.osd.geometry.height 110
+theosctl set config.osd.position.vertical bottom
+theosctl set config.osd.position.y 24
+
+# Typography
+theosctl set config.osd.typography.family "DejaVu Sans"
+theosctl set config.osd.typography.acronym_size 34.0
+
+# Level panel (flattened sub-objects use underscores)
+theosctl set config.osd.level.slider_height 8
+theosctl set config.osd.level.text_size 18.0
+
+# Remove an override and return to the schema/default value
+theosctl reset config.osd.material
+```
+
+`theosctl set` rejects values that violate the schema, for example
+`geometry.width` below 80 or an unknown `material` name. `level.slider`,
+`level.text`, and `level.brightness` are represented as flat second-level
+keys (`level.slider_height`, `level.text_size`, `level.brightness_warm`)
+because sessiond's D-Bus schema depth limit cannot encode a third nested
+object; the YAML file keeps the nested `level:` structure.
 
 Via configuration file:
 ```yaml

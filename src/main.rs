@@ -22,7 +22,7 @@ mod wayland;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 
 use cli::{Command, USAGE};
 use ipc::Delivery;
@@ -88,23 +88,25 @@ fn run(
             Ok(())
         }
         Delivery::Server(server) => {
-            // Only the process that owns the surface needs colours. Reading
-            // sessiond here keeps the common update path free of D-Bus calls.
+            // Only the process that owns the surface renders, so it reads the
+            // sessiond snapshot here and keeps the common update path free of
+            // D-Bus calls.
             let snapshot = match sessiond::fetch() {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     warn!(
-                        "session-wide UI tokens unavailable ({error}); \
+                        "sessiond configuration unavailable ({error}); \
                          using the configuration file and defaults"
                     );
                     sessiond::Snapshot::default()
                 }
             };
-            let ui: sessiond::UiTokens = (&snapshot).into();
-            let (config, warnings) = config::load_with_ui(&config_path, &home, &ui);
+            let (config, warnings) = config::load_with_snapshot(&config_path, &home, &snapshot);
             for warning in warnings {
                 warn!("{warning}");
             }
+            debug!("sessiond snapshot: {snapshot:?}");
+            debug!("effective configuration: {config:?}");
             info!("loaded configuration from {}", config_path.display());
             osd::run(content, config, server)?;
             Ok(())

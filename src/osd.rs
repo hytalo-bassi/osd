@@ -464,6 +464,10 @@ impl Osd {
         layer.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
         let (top, right, bottom, left) = self.margins(1.0);
         layer.set_margin(top, right, bottom, left);
+        debug!(
+            "layer anchors {:?}, margins top={top} right={right} bottom={bottom} left={left}",
+            self.anchors()
+        );
 
         info!(
             "blur: material={:?} manager_present={} capability_blur={}",

@@ -13,7 +13,7 @@
 //! Snapshot keys follow the pattern:
 //! - `config.ui.accent` → System-wide accent color (highest priority)
 //! - `config.osd.colors.primary` → OSD-specific primary color
-//! - `config.osd.level.slider.height` → OSD-specific slider height
+//! - `config.osd.level.slider_height` → OSD-specific slider height
 //! - `config.osd.material` → OSD material type
 //!
 //! Reads directly without D-Bus or zbus. If the file is missing or unreadable,
@@ -220,21 +220,23 @@ pub fn fetch() -> Result<Snapshot, String> {
         level_icon_container_size: get_i32(obj, "config.osd.level.icon_container_size"),
         level_icon_size: get_i32(obj, "config.osd.level.icon_size"),
 
-        // Level slider
-        level_slider_width: get_i32(obj, "config.osd.level.slider.width"),
-        level_slider_height: get_i32(obj, "config.osd.level.slider.height"),
-        level_slider_radius: get_i32(obj, "config.osd.level.slider.radius"),
-        level_slider_gap: get_i32(obj, "config.osd.level.slider.gap"),
-        level_slider_track: get_string(obj, "config.osd.level.slider.track"),
-        level_slider_fill: get_string(obj, "config.osd.level.slider.fill"),
+        // Level slider. The schema keeps these as second-level keys
+        // (`level.slider_width`) because sessiond's D-Bus schema depth limit
+        // cannot represent a third nested object.
+        level_slider_width: get_i32(obj, "config.osd.level.slider_width"),
+        level_slider_height: get_i32(obj, "config.osd.level.slider_height"),
+        level_slider_radius: get_i32(obj, "config.osd.level.slider_radius"),
+        level_slider_gap: get_i32(obj, "config.osd.level.slider_gap"),
+        level_slider_track: get_string(obj, "config.osd.level.slider_track"),
+        level_slider_fill: get_string(obj, "config.osd.level.slider_fill"),
 
         // Level text
-        level_text_size: get_f64(obj, "config.osd.level.text.size"),
-        level_text_weight: get_i32(obj, "config.osd.level.text.weight"),
-        level_text_gap: get_i32(obj, "config.osd.level.text.gap"),
+        level_text_size: get_f64(obj, "config.osd.level.text_size"),
+        level_text_weight: get_i32(obj, "config.osd.level.text_weight"),
+        level_text_gap: get_i32(obj, "config.osd.level.text_gap"),
 
         // Level brightness
-        level_brightness_warm: get_string(obj, "config.osd.level.brightness.warm"),
+        level_brightness_warm: get_string(obj, "config.osd.level.brightness_warm"),
 
         // Level flags
         level_volume_show_mute_mark: get_bool(obj, "config.osd.level.volume_show_mute_mark"),
@@ -330,8 +332,8 @@ mod tests {
                 "config.osd.animation.kind": "fade",
                 "config.osd.timer.duration_ms": 2000,
                 "config.osd.level.width": 300,
-                "config.osd.level.slider.height": 8,
-                "config.osd.level.text.size": 18.0,
+                "config.osd.level.slider_height": 8,
+                "config.osd.level.text_size": 18.0,
                 "config.osd.level.volume_show_mute_mark": true,
                 "config.ui.accent": "#89B4FA"
             }

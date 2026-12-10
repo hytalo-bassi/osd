@@ -385,12 +385,35 @@ pub fn default_path(home: &Path) -> PathBuf {
 
 /// Load a configuration file and resolve it against session-wide tokens.
 ///
-/// Missing files silently yield the YAML defaults, which still inherit any
-/// tokens supplied by sessiond. Unreadable or malformed files yield defaults
-/// plus a warning, again with sessiond tokens applied.
+/// This is the pre-snapshot entry point kept for token-only callers and tests.
+#[cfg(test)]
 pub fn load_with_ui(path: &Path, home: &Path, ui: &UiTokens) -> (Config, Vec<String>) {
+    load_config(path, |raw| resolve(raw, home, ui))
+}
+
+/// Load a configuration file with the complete `theos-sessiond` snapshot
+/// applied on top of the YAML layer.
+///
+/// Precedence, lowest to highest: built-in defaults, YAML file,
+/// `config.osd.*` snapshot values, `config.ui.*` system tokens.
+///
+/// The snapshot always contains every schema default, so a value equal to the
+/// built-in default is treated as "not overridden" to keep a user YAML file
+/// effective for fields that were never changed through `theosctl`.
+pub fn load_with_snapshot(path: &Path, home: &Path, snapshot: &Snapshot) -> (Config, Vec<String>) {
+    let ui = UiTokens::from(snapshot);
+    load_config(path, |mut raw| {
+        apply_snapshot(&mut raw, snapshot);
+        resolve(raw, home, &ui)
+    })
+}
+
+fn load_config(
+    path: &Path,
+    resolve_raw: impl Fn(RawConfig) -> (Config, Vec<String>),
+) -> (Config, Vec<String>) {
     let fallback = |warning: Option<String>| {
-        let (config, mut warnings) = resolve(RawConfig::default(), home, ui);
+        let (config, mut warnings) = resolve_raw(RawConfig::default());
         if let Some(warning) = warning {
             warnings.insert(0, warning);
         }
@@ -424,7 +447,7 @@ pub fn load_with_ui(path: &Path, home: &Path, ui: &UiTokens) -> (Config, Vec<Str
     }
 
     match std::fs::read_to_string(path) {
-        Ok(text) => parse_with_ui(&text, home, ui),
+        Ok(text) => parse_text(&text, resolve_raw),
         Err(err) => fallback(Some(format!(
             "cannot read {}: {err}; using defaults",
             path.display()
@@ -432,20 +455,382 @@ pub fn load_with_ui(path: &Path, home: &Path, ui: &UiTokens) -> (Config, Vec<Str
     }
 }
 
-/// Parse configuration text without session-wide tokens. Test-only helper.
-#[cfg(test)]
-pub fn parse_str(text: &str, home: &Path) -> (Config, Vec<String>) {
-    parse_with_ui(text, home, &UiTokens::default())
-}
-
-fn parse_with_ui(text: &str, home: &Path, ui: &UiTokens) -> (Config, Vec<String>) {
+fn parse_text(
+    text: &str,
+    resolve_raw: impl Fn(RawConfig) -> (Config, Vec<String>),
+) -> (Config, Vec<String>) {
     match serde_yaml_ng::from_str::<RawConfig>(text) {
-        Ok(raw) => resolve(raw, home, ui),
+        Ok(raw) => resolve_raw(raw),
         Err(err) => {
-            let (config, mut warnings) = resolve(RawConfig::default(), home, ui);
+            let (config, mut warnings) = resolve_raw(RawConfig::default());
             warnings.insert(0, format!("invalid YAML ({err}); using defaults"));
             (config, warnings)
         }
+    }
+}
+
+/// Parse configuration text without session-wide tokens. Test-only helper.
+#[cfg(test)]
+pub fn parse_str(text: &str, home: &Path) -> (Config, Vec<String>) {
+    parse_text(text, |raw| resolve(raw, home, &UiTokens::default()))
+}
+
+/// Parse configuration text with the complete snapshot overlay. Test helper.
+#[cfg(test)]
+fn parse_str_with_snapshot(text: &str, home: &Path, snapshot: &Snapshot) -> (Config, Vec<String>) {
+    let ui = UiTokens::from(snapshot);
+    parse_text(text, |mut raw| {
+        apply_snapshot(&mut raw, snapshot);
+        resolve(raw, home, &ui)
+    })
+}
+
+/// Overlay non-default snapshot values onto the raw YAML layer.
+///
+/// Values equal to the built-in default are skipped so the YAML layer stays
+/// meaningful; schema defaults are always published in the snapshot and would
+/// otherwise shadow every user setting.
+fn apply_snapshot(raw: &mut RawConfig, snapshot: &Snapshot) {
+    let defaults = Config::default();
+
+    macro_rules! overlay {
+        ($target:expr, $value:expr) => {
+            if let Some(value) = $value {
+                $target = Some(value);
+            }
+        };
+    }
+
+    overlay!(raw.material, differs_enum(&snapshot.material, "solid"));
+
+    let colors = raw.colors.get_or_insert_with(RawColors::default);
+    overlay!(
+        colors.background,
+        differs_color(&snapshot.colors_background, defaults.colors.background)
+    );
+    overlay!(
+        colors.foreground,
+        differs_color(&snapshot.colors_foreground, defaults.colors.foreground)
+    );
+    overlay!(
+        colors.primary,
+        differs_color(&snapshot.colors_primary, defaults.colors.primary)
+    );
+    overlay!(
+        colors.secondary,
+        differs_color(&snapshot.colors_secondary, defaults.colors.secondary)
+    );
+    overlay!(
+        colors.border,
+        differs_color(&snapshot.colors_border, defaults.colors.border)
+    );
+    overlay!(
+        colors.shadow,
+        differs_optional_color(&snapshot.colors_shadow)
+    );
+
+    let typography = raw.typography.get_or_insert_with(RawTypography::default);
+    overlay!(
+        typography.family,
+        differs_str(&snapshot.typography_family, &defaults.typography.family)
+    );
+    overlay!(
+        typography.acronym_size,
+        differs_f64(
+            snapshot.typography_acronym_size,
+            defaults.typography.acronym_size,
+        )
+    );
+    overlay!(
+        typography.full_name_size,
+        differs_f64(
+            snapshot.typography_full_name_size,
+            defaults.typography.full_name_size,
+        )
+    );
+    overlay!(
+        typography.acronym_weight,
+        differs_i32(
+            snapshot.typography_acronym_weight,
+            defaults.typography.acronym_weight,
+        )
+        .map(|value| value.to_string())
+    );
+    overlay!(
+        typography.full_name_weight,
+        differs_i32(
+            snapshot.typography_full_name_weight,
+            defaults.typography.full_name_weight,
+        )
+        .map(|value| value.to_string())
+    );
+
+    let icon = raw.icon.get_or_insert_with(RawIcon::default);
+    overlay!(
+        icon.size,
+        differs_i32(snapshot.icon_size, defaults.icon.size)
+    );
+    overlay!(icon.path, differs_optional_str(&snapshot.icon_path));
+    overlay!(icon.theme, differs_optional_str(&snapshot.icon_theme));
+    overlay!(
+        icon.theme_path,
+        differs_optional_str(&snapshot.icon_theme_path)
+    );
+
+    let geometry = raw.geometry.get_or_insert_with(RawGeometry::default);
+    overlay!(
+        geometry.width,
+        differs_i32(snapshot.geometry_width, defaults.geometry.width)
+    );
+    overlay!(
+        geometry.height,
+        differs_i32(snapshot.geometry_height, defaults.geometry.height)
+    );
+    overlay!(
+        geometry.padding,
+        differs_i32(snapshot.geometry_padding, defaults.geometry.padding)
+    );
+    overlay!(
+        geometry.radius,
+        differs_i32(snapshot.geometry_radius, defaults.geometry.radius)
+    );
+    overlay!(
+        geometry.icon_container_size,
+        differs_i32(
+            snapshot.geometry_icon_container_size,
+            defaults.geometry.icon_container_size,
+        )
+    );
+    overlay!(
+        geometry.icon_size,
+        differs_i32(snapshot.geometry_icon_size, defaults.geometry.icon_size)
+    );
+    overlay!(
+        geometry.spacing,
+        differs_i32(snapshot.geometry_spacing, defaults.geometry.spacing)
+    );
+
+    let position = raw.position.get_or_insert_with(RawPosition::default);
+    overlay!(
+        position.horizontal,
+        differs_enum(
+            &snapshot.position_horizontal,
+            horizontal_name(defaults.position.horizontal),
+        )
+    );
+    overlay!(
+        position.vertical,
+        differs_enum(
+            &snapshot.position_vertical,
+            vertical_name(defaults.position.vertical),
+        )
+    );
+    overlay!(
+        position.x,
+        differs_i32(snapshot.position_x, defaults.position.x)
+    );
+    overlay!(
+        position.y,
+        differs_i32(snapshot.position_y, defaults.position.y)
+    );
+    overlay!(
+        position.monitor,
+        differs_monitor(&snapshot.position_monitor)
+    );
+
+    let animation = raw.animation.get_or_insert_with(RawAnimation::default);
+    overlay!(
+        animation.kind,
+        differs_enum(
+            &snapshot.animation_kind,
+            animation_kind_name(defaults.animation.kind),
+        )
+    );
+    overlay!(
+        animation.duration_ms,
+        differs_u64(
+            snapshot.animation_duration_ms,
+            defaults.animation.duration_ms,
+        )
+    );
+
+    let timer = raw.timer.get_or_insert_with(RawTimer::default);
+    overlay!(
+        timer.duration_ms,
+        differs_u64(snapshot.timer_duration_ms, defaults.timer.duration_ms)
+    );
+
+    let level = raw.level.get_or_insert_with(RawLevel::default);
+    overlay!(
+        level.width,
+        differs_i32(snapshot.level_width, defaults.level.width)
+    );
+    overlay!(
+        level.height,
+        differs_i32(snapshot.level_height, defaults.level.height)
+    );
+    overlay!(
+        level.padding,
+        differs_i32(snapshot.level_padding, defaults.level.padding)
+    );
+    overlay!(
+        level.radius,
+        differs_i32(snapshot.level_radius, defaults.level.radius)
+    );
+    overlay!(
+        level.icon_container_size,
+        differs_i32(
+            snapshot.level_icon_container_size,
+            defaults.level.icon_container_size,
+        )
+    );
+    overlay!(
+        level.icon_size,
+        differs_i32(snapshot.level_icon_size, defaults.level.icon_size)
+    );
+
+    let slider = level.slider.get_or_insert_with(RawLevelSlider::default);
+    overlay!(
+        slider.width,
+        differs_i32(snapshot.level_slider_width, defaults.level.slider.width)
+    );
+    overlay!(
+        slider.height,
+        differs_i32(snapshot.level_slider_height, defaults.level.slider.height)
+    );
+    overlay!(
+        slider.radius,
+        differs_i32(snapshot.level_slider_radius, defaults.level.slider.radius)
+    );
+    overlay!(
+        slider.gap,
+        differs_i32(snapshot.level_slider_gap, defaults.level.slider.gap)
+    );
+    overlay!(
+        slider.track,
+        differs_color(&snapshot.level_slider_track, defaults.level.slider.track)
+    );
+    overlay!(
+        slider.fill,
+        differs_color(&snapshot.level_slider_fill, defaults.level.slider.fill)
+    );
+
+    let text = level.text.get_or_insert_with(RawLevelText::default);
+    overlay!(
+        text.size,
+        differs_f64(snapshot.level_text_size, defaults.level.text.size)
+    );
+    overlay!(
+        text.weight,
+        differs_i32(snapshot.level_text_weight, defaults.level.text.weight)
+            .map(|value| value.to_string())
+    );
+    overlay!(
+        text.gap,
+        differs_i32(snapshot.level_text_gap, defaults.level.text.gap)
+    );
+
+    let brightness = level
+        .brightness
+        .get_or_insert_with(RawLevelBrightness::default);
+    overlay!(
+        brightness.warm,
+        differs_color(
+            &snapshot.level_brightness_warm,
+            defaults.level.brightness.warm,
+        )
+    );
+
+    overlay!(
+        level.volume_show_mute_mark,
+        differs_bool(
+            snapshot.level_volume_show_mute_mark,
+            defaults.level.volume_show_mute_mark,
+        )
+    );
+}
+
+fn differs_str(value: &Option<String>, default: &str) -> Option<String> {
+    let value = value.as_deref()?.trim();
+    (!value.is_empty() && value != default).then(|| value.to_owned())
+}
+
+fn differs_optional_str(value: &Option<String>) -> Option<String> {
+    let value = value.as_deref()?.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn differs_enum(value: &Option<String>, default: &str) -> Option<String> {
+    let value = value.as_deref()?.trim();
+    (!value.is_empty() && !value.eq_ignore_ascii_case(default)).then(|| value.to_owned())
+}
+
+fn differs_monitor(value: &Option<String>) -> Option<String> {
+    let value = value.as_deref()?.trim();
+    (!value.is_empty() && !value.eq_ignore_ascii_case("focused")).then(|| value.to_owned())
+}
+
+fn differs_color(value: &Option<String>, default: Color) -> Option<String> {
+    let value = value.as_deref()?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if Color::parse(value).is_ok_and(|color| color == default) {
+        return None;
+    }
+    Some(value.to_owned())
+}
+
+fn differs_optional_color(value: &Option<String>) -> Option<String> {
+    let value = value.as_deref()?.trim();
+    if value.is_empty()
+        || value.eq_ignore_ascii_case("none")
+        || value.eq_ignore_ascii_case("transparent")
+    {
+        return None;
+    }
+    Some(value.to_owned())
+}
+
+fn differs_i32(value: Option<i32>, default: i32) -> Option<i64> {
+    value.filter(|value| *value != default).map(i64::from)
+}
+
+fn differs_u64(value: Option<u64>, default: u64) -> Option<i64> {
+    value
+        .filter(|value| *value != default)
+        .and_then(|value| i64::try_from(value).ok())
+}
+
+fn differs_f64(value: Option<f64>, default: f64) -> Option<f64> {
+    value.filter(|value| *value != default)
+}
+
+fn differs_bool(value: Option<bool>, default: bool) -> Option<bool> {
+    value.filter(|value| *value != default)
+}
+
+fn horizontal_name(value: Horizontal) -> &'static str {
+    match value {
+        Horizontal::Left => "left",
+        Horizontal::Center => "center",
+        Horizontal::Right => "right",
+    }
+}
+
+fn vertical_name(value: Vertical) -> &'static str {
+    match value {
+        Vertical::Top => "top",
+        Vertical::Center => "center",
+        Vertical::Bottom => "bottom",
+    }
+}
+
+fn animation_kind_name(value: AnimationKind) -> &'static str {
+    match value {
+        AnimationKind::Fade => "fade",
+        AnimationKind::Slide => "slide",
+        AnimationKind::None => "none",
     }
 }
 
@@ -1140,7 +1525,7 @@ mod tests {
     }
 
     fn parse_with_tokens(text: &str, ui: &UiTokens) -> (Config, Vec<String>) {
-        parse_with_ui(text, &home(), ui)
+        parse_text(text, |raw| resolve(raw, &home(), ui))
     }
 
     fn tokens() -> UiTokens {
@@ -1218,6 +1603,203 @@ mod tests {
         let (cfg, warnings) = parse_with_tokens("colors: [not a map", &tokens());
         assert_eq!(cfg.colors.primary, Color::parse("#8BC7A0").unwrap());
         assert!(warnings[0].contains("invalid YAML"));
+    }
+
+    #[test]
+    fn snapshot_overlay_covers_every_declared_field() {
+        let snapshot = Snapshot {
+            material: Some("glass".to_owned()),
+            colors_background: Some("#101112".to_owned()),
+            colors_foreground: Some("#E0E0E0".to_owned()),
+            colors_primary: Some("#112233".to_owned()),
+            colors_secondary: Some("#445566".to_owned()),
+            colors_border: Some("#778899".to_owned()),
+            colors_shadow: Some("#00000080".to_owned()),
+            typography_family: Some("Inter".to_owned()),
+            typography_acronym_size: Some(40.0),
+            typography_full_name_size: Some(18.0),
+            typography_acronym_weight: Some(800),
+            typography_full_name_weight: Some(500),
+            icon_size: Some(64),
+            icon_path: Some("/tmp/icon.svg".to_owned()),
+            icon_theme: Some("custom".to_owned()),
+            icon_theme_path: Some("/tmp/icons".to_owned()),
+            geometry_width: Some(360),
+            geometry_height: Some(120),
+            geometry_padding: Some(8),
+            geometry_radius: Some(20),
+            geometry_icon_container_size: Some(72),
+            geometry_icon_size: Some(40),
+            geometry_spacing: Some(6),
+            position_horizontal: Some("left".to_owned()),
+            position_vertical: Some("bottom".to_owned()),
+            position_x: Some(12),
+            position_y: Some(24),
+            position_monitor: Some("DP-1".to_owned()),
+            animation_kind: Some("slide".to_owned()),
+            animation_duration_ms: Some(260),
+            timer_duration_ms: Some(1500),
+            level_width: Some(320),
+            level_height: Some(260),
+            level_padding: Some(12),
+            level_radius: Some(24),
+            level_icon_container_size: Some(140),
+            level_icon_size: Some(48),
+            level_slider_width: Some(180),
+            level_slider_height: Some(10),
+            level_slider_radius: Some(5),
+            level_slider_gap: Some(4),
+            level_slider_track: Some("#222222".to_owned()),
+            level_slider_fill: Some("#333333".to_owned()),
+            level_text_size: Some(20.0),
+            level_text_weight: Some(700),
+            level_text_gap: Some(8),
+            level_brightness_warm: Some("#FFAA00".to_owned()),
+            level_volume_show_mute_mark: Some(false),
+            ..Snapshot::default()
+        };
+
+        let (cfg, warnings) = parse_str_with_snapshot("{}", &home(), &snapshot);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+        assert_eq!(cfg.material, Material::Glass);
+        assert_eq!(cfg.colors.background, Color::parse("#101112").unwrap());
+        assert_eq!(cfg.colors.foreground, Color::parse("#E0E0E0").unwrap());
+        assert_eq!(cfg.colors.primary, Color::parse("#112233").unwrap());
+        assert_eq!(cfg.colors.secondary, Color::parse("#445566").unwrap());
+        assert_eq!(cfg.colors.border, Color::parse("#778899").unwrap());
+        assert_eq!(cfg.colors.shadow, Some(Color::parse("#00000080").unwrap()));
+
+        assert_eq!(cfg.typography.family, "Inter");
+        assert_eq!(cfg.typography.acronym_size, 40.0);
+        assert_eq!(cfg.typography.full_name_size, 18.0);
+        assert_eq!(cfg.typography.acronym_weight, 800);
+        assert_eq!(cfg.typography.full_name_weight, 500);
+
+        assert_eq!(cfg.icon.size, 64);
+        assert_eq!(cfg.icon.path.as_deref(), Some(Path::new("/tmp/icon.svg")));
+        assert_eq!(cfg.icon.theme.as_deref(), Some("custom"));
+        assert_eq!(
+            cfg.icon.theme_path.as_deref(),
+            Some(Path::new("/tmp/icons"))
+        );
+
+        assert_eq!(cfg.geometry.width, 360);
+        assert_eq!(cfg.geometry.height, 120);
+        assert_eq!(cfg.geometry.padding, 8);
+        assert_eq!(cfg.geometry.radius, 20);
+        assert_eq!(cfg.geometry.icon_container_size, 72);
+        assert_eq!(cfg.geometry.icon_size, 40);
+        assert_eq!(cfg.geometry.spacing, 6);
+
+        assert_eq!(cfg.position.horizontal, Horizontal::Left);
+        assert_eq!(cfg.position.vertical, Vertical::Bottom);
+        assert_eq!(cfg.position.x, 12);
+        assert_eq!(cfg.position.y, 24);
+        assert_eq!(cfg.position.monitor, Monitor::Named("DP-1".to_owned()));
+
+        assert_eq!(cfg.animation.kind, AnimationKind::Slide);
+        assert_eq!(cfg.animation.duration_ms, 260);
+        assert_eq!(cfg.timer.duration_ms, 1500);
+
+        assert_eq!(cfg.level.width, 320);
+        assert_eq!(cfg.level.height, 260);
+        assert_eq!(cfg.level.padding, 12);
+        assert_eq!(cfg.level.radius, 24);
+        assert_eq!(cfg.level.icon_container_size, 140);
+        assert_eq!(cfg.level.icon_size, 48);
+        assert_eq!(cfg.level.slider.width, 180);
+        assert_eq!(cfg.level.slider.height, 10);
+        assert_eq!(cfg.level.slider.radius, 5);
+        assert_eq!(cfg.level.slider.gap, 4);
+        assert_eq!(cfg.level.slider.track, Color::parse("#222222").unwrap());
+        assert_eq!(cfg.level.slider.fill, Color::parse("#333333").unwrap());
+        assert_eq!(cfg.level.text.size, 20.0);
+        assert_eq!(cfg.level.text.weight, 700);
+        assert_eq!(cfg.level.text.gap, 8);
+        assert_eq!(cfg.level.brightness.warm, Color::parse("#FFAA00").unwrap());
+        assert!(!cfg.level.volume_show_mute_mark);
+    }
+
+    #[test]
+    fn snapshot_non_default_values_override_yaml() {
+        let snapshot = Snapshot {
+            geometry_width: Some(320),
+            ..Snapshot::default()
+        };
+        let (cfg, warnings) =
+            parse_str_with_snapshot("geometry:\n  width: 420\n", &home(), &snapshot);
+        assert!(warnings.is_empty());
+        assert_eq!(cfg.geometry.width, 320);
+    }
+
+    #[test]
+    fn snapshot_defaults_leave_yaml_values_effective() {
+        let snapshot = Snapshot {
+            geometry_width: Some(300),
+            material: Some("solid".to_owned()),
+            ..Snapshot::default()
+        };
+        let (cfg, warnings) = parse_str_with_snapshot(
+            "geometry:\n  width: 420\nmaterial: glass\n",
+            &home(),
+            &snapshot,
+        );
+        assert!(warnings.is_empty());
+        assert_eq!(cfg.geometry.width, 420);
+        assert_eq!(cfg.material, Material::Glass);
+    }
+
+    #[test]
+    fn default_snapshot_icon_paths_leave_yaml_values_effective() {
+        // The schema publishes empty strings for the icon fields. Those are
+        // defaults, not overrides, and must not clobber a YAML icon block.
+        let snapshot = Snapshot {
+            icon_path: Some(String::new()),
+            icon_theme: Some(String::new()),
+            icon_theme_path: Some(String::new()),
+            icon_size: Some(42),
+            ..Snapshot::default()
+        };
+        let (cfg, warnings) = parse_str_with_snapshot(
+            "icon:\n  size: 64\n  path: /tmp/yaml.svg\n  theme: yaml-theme\n  theme_path: /tmp/yaml-icons\n",
+            &home(),
+            &snapshot,
+        );
+        assert!(warnings.is_empty());
+        assert_eq!(cfg.icon.size, 64);
+        assert_eq!(cfg.icon.path.as_deref(), Some(Path::new("/tmp/yaml.svg")));
+        assert_eq!(cfg.icon.theme.as_deref(), Some("yaml-theme"));
+        assert_eq!(
+            cfg.icon.theme_path.as_deref(),
+            Some(Path::new("/tmp/yaml-icons"))
+        );
+    }
+
+    #[test]
+    fn invalid_snapshot_values_warn_and_fall_back() {
+        let snapshot = Snapshot {
+            colors_background: Some("not-a-colour".to_owned()),
+            position_vertical: Some("upside-down".to_owned()),
+            ..Snapshot::default()
+        };
+        let (cfg, warnings) = parse_str_with_snapshot("{}", &home(), &snapshot);
+        assert_eq!(cfg.colors.background, Config::default().colors.background);
+        assert_eq!(cfg.position.vertical, Config::default().position.vertical);
+        assert!(warnings.iter().any(|w| w.contains("colors.background")));
+        assert!(warnings.iter().any(|w| w.contains("position.vertical")));
+    }
+
+    #[test]
+    fn snapshot_ui_token_wins_when_osd_colour_is_the_default() {
+        let snapshot = Snapshot {
+            ui_accent: Some("#8BC7A0".to_owned()),
+            colors_primary: Some("#89B4FA".to_owned()),
+            ..Snapshot::default()
+        };
+        let (cfg, warnings) = parse_str_with_snapshot("{}", &home(), &snapshot);
+        assert!(warnings.is_empty());
+        assert_eq!(cfg.colors.primary, Color::parse("#8BC7A0").unwrap());
     }
 
     #[test]
